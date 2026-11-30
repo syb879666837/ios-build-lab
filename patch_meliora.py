@@ -79,7 +79,7 @@ def main():
         print("用法: patch_meliora.py <src> [级别]")
         return 2
     root = sys.argv[1]
-    level = int(sys.argv[2]) if len(sys.argv) > 2 else "2"
+    level = int(sys.argv[2]) if len(sys.argv) > 2 else 2
     if not os.path.isdir(root):
         print(f"[error] 目录不存在: {root}")
         return 1
