@@ -1,0 +1,114 @@
+name: Build MeloNX new-engine IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_repo:
+        description: 'Source repository'
+        required: false
+        default: 'TAKAGIVEGETA/Melo'
+      src_ref:
+        description: 'Source branch/tag'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 180
+
+    steps:
+      - name: Clone source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ github.event.inputs.src_ref }}" \
+            "https://github.com/${{ github.event.inputs.src_repo }}.git" src
+          ls src
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          dotnet --version
+
+      - name: Build Ryujinx.Library (NativeAOT ios-arm64)
+        working-directory: src
+        run: |
+          dotnet publish src/Ryujinx.Library \
+            -c Release \
+            -r ios-arm64 \
+            --self-contained true \
+            -p:ExtraDefineConstants=DISABLE_UPDATER
+
+      - name: Archive MeloNX (unsigned)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project src/MeloNX/MeloNX.xcodeproj \
+            -scheme MeloNX \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/MeloNX.xcarchive" \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            DEVELOPMENT_TEAM=''
+
+      - name: Embed entitlements (ad-hoc signature)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP="build/MeloNX.xcarchive/Products/Applications/MeloNX.app"
+          if [ ! -d "$APP" ]; then
+            echo "Expected app bundle not found: $APP" >&2
+            exit 1
+          fi
+          APPEX=$(find "$APP/PlugIns" -maxdepth 1 -name '*.appex' -print -quit 2>/dev/null || true)
+          if [ -n "$APPEX" ]; then
+            echo "Signing appex: $APPEX"
+            codesign --force --sign - \
+              --entitlements src/MeloNX/MeloNXRamDonor/MeloNXRamDonor.entitlements \
+              "$APPEX"
+          fi
+          codesign --force --sign - --generate-entitlement-der \
+            --entitlements src/MeloNX/MeloNX/MeloNX.entitlements \
+            "$APP"
+          echo "Main app entitlements:"
+          codesign -d --entitlements :- "$APP" || true
+
+      - name: Package unsigned IPA
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP="build/MeloNX.xcarchive/Products/Applications/MeloNX.app"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/MeloNX.app
+          cd build
+          rm -f MeloNX-new.ipa
+          zip -qry MeloNX-new.ipa Payload
+          ls -lh MeloNX-new.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeloNX-new-ipa
+          path: src/build/MeloNX-new.ipa
+          if-no-files-found: error
+          retention-days: 30
