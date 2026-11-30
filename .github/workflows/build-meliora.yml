@@ -169,7 +169,7 @@ jobs:
               fi
             done < <(find "$app" -type f -print0)
             ldid -S"$2" "$app/$EXEC"
-            ( cd "$stage" && zip -qry "build/out/$1" Payload )
+            ( cd "$stage" && zip -qry "$GITHUB_WORKSPACE/src/build/out/$1" Payload )
             rm -rf "$stage"
           }
           make_ipa "${BASE}.ipa" build/ent-standard.plist
