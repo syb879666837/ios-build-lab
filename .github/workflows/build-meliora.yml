@@ -1,0 +1,198 @@
+name: Build Meliora (custom, iOS 16.6)
+
+# 在 GitHub 免费 macOS runner 上编译 Meliora 定制版。
+# 只从上游拉源码，只产出未签名 IPA，不改上游任何东西。
+
+on:
+  push:
+    branches: [meliora-build]
+  workflow_dispatch:
+    inputs:
+      patch_level:
+        description: "补丁级别：1=只降部署目标（诊断基线）；2=再加引擎默认值"
+        required: false
+        default: "2"
+
+concurrency:
+  group: meliora-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  PROJECT: src/MeloNX/MeloNX.xcodeproj
+  SCHEME: MeloNX
+  BUNDLE_ID: com.meliora.app
+  DYLIB_DIR: src/MeloNX/MeloNX/Dependencies/Dynamic Libraries
+  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '2' }}
+
+jobs:
+  build:
+    name: Build IPA (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout our repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream Meliora
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Quancore21/Meliora.git src
+          git -C src log --oneline -1 | tee build-upstream-commit.txt
+
+      - name: Apply patches
+        run: |
+          set -euo pipefail
+          python3 patch_meliora.py src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
+
+      - name: Guard - prebuilt libraries are real binaries
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if grep -rIl -m1 "git-lfs.github.com/spec/v1" src/MeloNX/MeloNX/Dependencies; then
+            echo "::error::Git LFS pointer files found. Commit real binaries instead."
+            exit 1
+          fi
+          shasum -a 256 -c distribution/ios/prebuilt.sha256
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('src/**/*.csproj', 'src/Directory.Packages.props', 'src/global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Toolchain info
+        working-directory: src
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          dotnet --info | head -n 20
+
+      - name: Build emulator core (.NET NativeAOT, ios-arm64)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p build/out
+          chmod +x distribution/ios/*.sh
+          echo "MELIORA_DOTNET=$(command -v dotnet)" >> "$GITHUB_ENV"
+          export MELIORA_DOTNET="$(command -v dotnet)"
+          ./distribution/ios/xc-compile.sh 2>&1 | tee build/core-build.log
+
+      - name: Stage emulator core into the Xcode project
+        working-directory: src
+        run: |
+          set -euo pipefail
+          BIN=src/Ryujinx.Headless.SDL2/bin/Release/net8.0/ios-arm64
+          SRC=""
+          for p in "$BIN/publish/Ryujinx.Headless.SDL2.dylib" "$BIN/native/Ryujinx.Headless.SDL2.dylib"; do
+            if [ -f "$p" ]; then SRC="$p"; break; fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "::error::Ryujinx.Headless.SDL2.dylib was not produced. Contents of $BIN:"
+            find "$BIN" -maxdepth 2 | head -n 60
+            exit 1
+          fi
+          lipo -info "$SRC" | tee /dev/stderr | grep -q arm64 || { echo "::error::core is not arm64"; exit 1; }
+          [ "$(stat -f%z "$SRC")" -gt 10000000 ] || { echo "::error::core dylib is suspiciously small"; exit 1; }
+          for sym in meliora_memory_configure meliora_memory_report meliora_memory_trim meliora_tex_cache_bytes meliora_save_caches meliora_telemetry_request_flush; do
+            nm -gU "$SRC" | grep -q " _${sym}\$" || { echo "::error::core does not export $sym"; exit 1; }
+          done
+          cp "$SRC" "src/MeloNX/MeloNX/Dependencies/Dynamic Libraries/Ryujinx.Headless.SDL2.dylib"
+          ls -l "src/MeloNX/MeloNX/Dependencies/Dynamic Libraries"/*.dylib
+
+      - name: Build app (unsigned)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project "src/MeloNX/MeloNX.xcodeproj" \
+            -scheme "MeloNX" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -skipMacroValidation -skipPackagePluginValidation \
+            PRODUCT_BUNDLE_IDENTIFIER="com.meliora.app" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            2>&1 | tee build/xcodebuild.log
+
+      - name: Package IPAs
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          [ -d "$APP_PATH" ] || { echo "::error::No .app produced"; exit 1; }
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          EXEC="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP_PATH/Info.plist")"
+          BASE="Meliora-custom-${VERSION}"
+          write_ent() {
+            {
+              echo '<?xml version="1.0" encoding="UTF-8"?>'
+              echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+              echo '<plist version="1.0"><dict>'
+              echo '<key>get-task-allow</key><true/>'
+              echo '<key>com.apple.developer.kernel.increased-memory-limit</key><true/>'
+              if [ "$2" = "1" ]; then
+                echo '<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>'
+              fi
+              echo '</dict></plist>'
+            } > "$1"
+          }
+          write_ent build/ent-standard.plist 0
+          write_ent build/ent-extended.plist 1
+          make_ipa() {
+            stage="$(mktemp -d)"
+            mkdir -p "$stage/Payload"
+            cp -R "$APP_PATH" "$stage/Payload/"
+            app="$stage/Payload/$(basename "$APP_PATH")"
+            find "$app" -name _CodeSignature -type d -prune -exec rm -rf {} +
+            while IFS= read -r -d '' f; do
+              if file -b "$f" | grep -q 'Mach-O'; then
+                codesign --remove-signature "$f" 2>/dev/null || true
+              fi
+            done < <(find "$app" -type f -print0)
+            ldid -S"$2" "$app/$EXEC"
+            ( cd "$stage" && zip -qry "build/out/$1" Payload )
+            rm -rf "$stage"
+          }
+          make_ipa "${BASE}.ipa" build/ent-standard.plist
+          make_ipa "${BASE}-extended-va.ipa" build/ent-extended.plist
+          ls -lh build/out
+
+      - name: Upload IPAs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meliora-ipa
+          path: src/build/out/*.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            src/build/*.log
+            src/patch.log
+            build-upstream-commit.txt
+          if-no-files-found: ignore
+          retention-days: 14
