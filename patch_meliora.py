@@ -111,14 +111,32 @@ def patch_adaptive(root):
     #    按 60fps 算预算会把正常 30fps 误判成卡顿、一路把分辨率降到底）
     old_budget = "double budgetMs = 1000.0 / MelioraFramePacing.TargetHz * MedianTolerance;"
     new_budget = (
-        "// Meliora-custom: floor the budget at 30 FPS (33.4 ms). Switch titles are\n"
-        "            // overwhelmingly 30 FPS; pacing against 60 FPS would read a healthy\n"
-        "            // 30 FPS game as permanently slow and walk the render scale to the floor.\n"
-        "            double budgetMs = Math.Max(1000.0 / MelioraFramePacing.TargetHz * MedianTolerance, 33.4);"
+        "// Meliora-custom: floor the budget at 25 FPS (40 ms). Switch titles are\n"
+        "            // overwhelmingly 30 FPS (33.3 ms); pacing against 60 FPS would read a\n"
+        "            // healthy 30 FPS game as permanently slow. 40 ms keeps 30 FPS frames\n"
+        "            // inside budget while still catching real 3D-scene stalls (60-80 ms).\n"
+        "            double budgetMs = Math.Max(1000.0 / MelioraFramePacing.TargetHz * MedianTolerance, 40.0);"
     )
     if old_budget in text and "Meliora-custom: floor the budget" not in text:
         text = text.replace(old_budget, new_budget, 1)
-        changes.append("budgetMs 加 33.4ms 下限（30fps 达标）")
+        changes.append("budgetMs 加 40ms 下限（30fps 达标）")
+
+    # 6) 治本：把"GPU 忙才降档"的门槛整个拿掉
+    #    实测日志 gpuBusy 长期 0~18%，任何正数门槛都够不着；而且这个指标测的是
+    #    GPU 命令线程的 CPU 占用率，不是显卡负载——CPU 在 fence 上空转等显卡时，
+    #    该线程反而闲着，指标显示"显卡很闲"，逻辑判成 CPU 瓶颈于是永不降档。
+    #    改成只要连续慢帧就降，让分辨率控制系统真正动起来。
+    old_gate = "bool gpuBound = busyFraction >= GpuBusyForDownStep;"
+    new_gate = (
+        "// Meliora-custom: busyFraction measures the GPU command thread's CPU time,\n"
+        "            // not GPU utilisation. While the CPU spins on fences it reads 0-18%,\n"
+        "            // so the upstream gate could never fire. Treat every sustained slow\n"
+        "            // window as down-step eligible.\n"
+        "            bool gpuBound = true;"
+    )
+    if old_gate in text and "Meliora-custom: busyFraction measures" not in text:
+        text = text.replace(old_gate, new_gate, 1)
+        changes.append("gpuBound 门槛移除（慢就降档）")
 
     if text != orig:
         write(path, text)
