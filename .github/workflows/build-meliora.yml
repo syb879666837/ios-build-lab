@@ -148,6 +148,7 @@ jobs:
               echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
               echo '<plist version="1.0"><dict>'
               echo '<key>get-task-allow</key><true/>'
+              echo '<key>dynamic-codesigning</key><true/>'
               echo '<key>com.apple.developer.kernel.increased-memory-limit</key><true/>'
               if [ "$2" = "1" ]; then
                 echo '<key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>'
