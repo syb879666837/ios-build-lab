@@ -61,27 +61,26 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/mvk.tar "$MVK_URL"
+          curl -fsSL --retry 3 -o /tmp/mvk.tar "$MVK_URL"
           mkdir -p /tmp/mvk && tar -xf /tmp/mvk.tar -C /tmp/mvk
-          NEW="$(find /tmp/mvk -name 'libMoltenVK.dylib' -path '*ios-arm64*' | head -n 1)"
-          [ -n "$NEW" ] || { echo "::error::libMoltenVK.dylib not found in MoltenVK-ios.tar"; exit 1; }
+          # 官方包结构：MoltenVK/MoltenVK/dylib -> dynamic/dylib（软链），真身在 dynamic/ 下
+          NEW="$(find /tmp/mvk -type f -path '*ios-arm64*MoltenVK.framework/MoltenVK' | head -n 1)"
+          [ -n "$NEW" ] || NEW="$(find /tmp/mvk -type f -name 'dylib' | head -n 1)"
+          [ -n "$NEW" ] || { echo "::error::MoltenVK 1.4.2 dylib not found"; exit 1; }
           lipo -info "$NEW"
-          # 实测路径：src/MeloNX/MeloNX/Dependencies/libMoltenVK.dylib（pbxproj 引用 Dependencies/libMoltenVK.dylib）
+          # 改 install name 成 MeloNX 的加载名，再伪签（TrollStore/ldid 会重签）
+          /usr/bin/install_name_tool -id "@rpath/libMoltenVK.dylib" "$NEW"
+          codesign --force --sign - --timestamp=none "$NEW" 2>/dev/null || true
           DEST="src/MeloNX/MeloNX/Dependencies/libMoltenVK.dylib"
           if [ -f "$DEST" ]; then
             cp "$NEW" "$DEST"
             echo "[ok] MoltenVK -> v1.4.2"
-            ls -la "$DEST"
-            shasum -a 256 "$DEST"
+            ls -la "$DEST"; shasum -a 256 "$DEST"; nm -gU "$DEST" | wc -l
           else
-            echo "::warning::libMoltenVK.dylib 不在 Dependencies/（上游挪窝了），找全仓库兜底"
+            echo "::warning::Dependencies/libMoltenVK.dylib 不在（上游挪窝），全仓库兜底"
             FOUND="$(find src/MeloNX -name 'libMoltenVK.dylib' -type f | head -n 1)"
-            if [ -n "$FOUND" ]; then
-              cp "$NEW" "$FOUND"
-              echo "[ok] MoltenVK -> v1.4.2 at $FOUND"
-            else
-              echo "::warning::MeloNX 未携带 MoltenVK，跳过"
-            fi
+            if [ -n "$FOUND" ]; then cp "$NEW" "$FOUND"; echo "[ok] MoltenVK -> v1.4.2 at $FOUND";
+            else echo "::warning::MeloNX 未携带 MoltenVK，跳过"; fi
           fi
 
       - name: Select Xcode
