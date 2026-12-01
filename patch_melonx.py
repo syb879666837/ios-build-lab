@@ -28,7 +28,14 @@ v4 级别 6「测量版」：
   H. Ryujinx.Common/ThreadCpuMonitor.cs：用 Mach task_threads/thread_info 每 2 秒采样
      每线程 CPU 时间与 QoS，写 Documents/logs/threadmon.log；启动 20 秒后把
      HLE.* / GPU.* / GUI.RenderLoop 提升到 USER_INTERACTIVE（pthread override）。
-     KernelContext 构造函数里启动。纯观测构建，便于决定下一步优化。
+     纯观测构建，便于决定下一步优化。
+  I. MVK 环境变量/最终配置落盘 tmp/mvkdiag.txt。
+
+v6 级别 7「帧时间分阶段测量」：
+  J. WindowBase.Render 主循环记录 WaitFifo/ProcessFrame/PresentLoop 耗时，
+     写 Documents/logs/frametime.log；Vulkan Window.Present 记录
+     acquire/flush/fence/submit 耗时，写 Documents/logs/presenttime.log。
+     用来判定 9fps 卡在 guest CPU、FIFO 处理、还是 GPU/呈现。
 """
 import os
 import re
@@ -1219,9 +1226,351 @@ def patch_mvk_diag(root):
     print("[ok] MVKInitialization.cs: MVK 诊断写沙盒 tmp/mvkdiag.txt")
 
 
+M2_PERF_MARK = f"{MARK}: frame-profiler"
+
+FRAMEPROFILER_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+
+namespace Ryujinx.Library
+{
+    /// <summary>
+    /// MeloNX-custom: frame-profiler.
+    /// Accumulates render-loop phase timings and appends one line per wall second to
+    /// Documents/logs/frametime.log, so field runs show where frame time actually goes.
+    /// </summary>
+    internal static class FrameProfiler
+    {
+        private const string Marker = "MeloNX-custom: frame-profiler";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _loops;
+        private static long _fifo;
+        private static long _presented;
+        private static long _wait;
+        private static long _process;
+        private static long _present;
+
+        public static void Sample(long t0, long t1, long t2, long t3, bool hadFifo, bool presented)
+        {
+            _loops++;
+            if (hadFifo)
+            {
+                _fifo++;
+            }
+            if (presented)
+            {
+                _presented++;
+            }
+            _wait += t1 - t0;
+            _process += t2 - t1;
+            _present += t3 - t2;
+
+            long now = _wall.ElapsedTicks;
+            if (now - _lastFlush < Stopwatch.Frequency)
+            {
+                return;
+            }
+
+            double ms = 1000.0 / Stopwatch.Frequency;
+            string line = string.Format(
+                "{0:HH:mm:ss.fff} {1} wall={2:F0}ms loops={3} fifo={4} presented={5} wait={6:F0}ms process={7:F0}ms present={8:F0}ms",
+                DateTime.UtcNow, Marker, (now - _lastFlush) * ms, _loops, _fifo, _presented,
+                _wait * ms, _process * ms, _present * ms);
+
+            _lastFlush = now;
+            _loops = 0;
+            _fifo = 0;
+            _presented = 0;
+            _wait = 0;
+            _process = 0;
+            _present = 0;
+
+            try
+            {
+                if (_path == null)
+                {
+                    string home = Environment.GetEnvironmentVariable("HOME");
+                    _path = string.IsNullOrEmpty(home)
+                        ? Path.Combine(Path.GetTempPath(), "frametime.log")
+                        : Path.Combine(home, "Documents", "logs", "frametime.log");
+                    string dir = Path.GetDirectoryName(_path);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                }
+                lock (_lock)
+                {
+                    File.AppendAllText(_path, line + "\n");
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+'''
+
+PRESENTPROFILER_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// MeloNX-custom: present-profiler.
+    /// Splits Vulkan present into acquire / flush / fence / submit phases and appends one
+    /// line per wall second to Documents/logs/presenttime.log.
+    /// </summary>
+    internal static class PresentProfiler
+    {
+        private const string Marker = "MeloNX-custom: present-profiler";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _frames;
+        private static long _acquire;
+        private static long _flush;
+        private static long _fence;
+        private static long _submit;
+
+        public static void Sample(long t0, long t1, long t2, long t3, long t4)
+        {
+            _frames++;
+            _acquire += t1 - t0;
+            _flush += t2 - t1;
+            _fence += t3 - t2;
+            _submit += t4 - t3;
+
+            long now = _wall.ElapsedTicks;
+            if (now - _lastFlush < Stopwatch.Frequency)
+            {
+                return;
+            }
+
+            double ms = 1000.0 / Stopwatch.Frequency;
+            string line = string.Format(
+                "{0:HH:mm:ss.fff} {1} wall={2:F0}ms frames={3} acquire={4:F0}ms flush={5:F0}ms fence={6:F0}ms submit={7:F0}ms",
+                DateTime.UtcNow, Marker, (now - _lastFlush) * ms, _frames,
+                _acquire * ms, _flush * ms, _fence * ms, _submit * ms);
+
+            _lastFlush = now;
+            _frames = 0;
+            _acquire = 0;
+            _flush = 0;
+            _fence = 0;
+            _submit = 0;
+
+            try
+            {
+                if (_path == null)
+                {
+                    string home = Environment.GetEnvironmentVariable("HOME");
+                    _path = string.IsNullOrEmpty(home)
+                        ? Path.Combine(Path.GetTempPath(), "presenttime.log")
+                        : Path.Combine(home, "Documents", "logs", "presenttime.log");
+                    string dir = Path.GetDirectoryName(_path);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                }
+                lock (_lock)
+                {
+                    File.AppendAllText(_path, line + "\n");
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+'''
+
+
+def patch_frame_profiler(root):
+    """J（级别 7）：渲染主循环/呈现路径分阶段计时，落盘 Documents/logs/*time.log。"""
+    lib = os.path.join(root, "Ryujinx.Library")
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    if not os.path.isdir(lib) or not os.path.isdir(vk):
+        print("[warn] 没找到 Ryujinx.Library / Ryujinx.Graphics.Vulkan，跳过帧计时")
+        return
+
+    target = os.path.join(lib, "FrameProfiler.cs")
+    if "class FrameProfiler" not in (read(target) if os.path.isfile(target) else ""):
+        write(target, FRAMEPROFILER_CS)
+        print("[ok] 新增 Ryujinx.Library/FrameProfiler.cs（主循环分阶段计时）")
+    else:
+        print("[info] FrameProfiler.cs 已存在，跳过")
+
+    target = os.path.join(vk, "PresentProfiler.cs")
+    if "class PresentProfiler" not in (read(target) if os.path.isfile(target) else ""):
+        write(target, PRESENTPROFILER_CS)
+        print("[ok] 新增 Ryujinx.Graphics.Vulkan/PresentProfiler.cs（呈现分阶段计时）")
+    else:
+        print("[info] PresentProfiler.cs 已存在，跳过")
+
+    path = os.path.join(lib, "Window", "WindowBase.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 WindowBase.cs，跳过主循环插桩")
+    else:
+        text = read(path)
+        if "FrameProfiler.Sample" in text:
+            print("[info] WindowBase.cs 已插桩，跳过")
+        else:
+            anchor = (
+                "                    if (Device.WaitFifo())\n"
+                "                    {\n"
+                "                        Device.Statistics.RecordFifoStart();\n"
+                "                        Device.ProcessFrame();\n"
+                "                        Device.Statistics.RecordFifoEnd();\n"
+                "                    }\n"
+                "\n"
+                "                    if (Device.PresentLoop(SwapBuffers))\n"
+            )
+            repl = (
+                "                    long __meloT0 = Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+                "                    bool __meloFifo = Device.WaitFifo(); // MeloNX-custom: perf\n"
+                "                    long __meloT1 = Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+                "\n"
+                "                    if (__meloFifo)\n"
+                "                    {\n"
+                "                        Device.Statistics.RecordFifoStart();\n"
+                "                        Device.ProcessFrame();\n"
+                "                        Device.Statistics.RecordFifoEnd();\n"
+                "                    }\n"
+                "\n"
+                "                    long __meloT2 = Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+                "                    bool __meloPres = Device.PresentLoop(SwapBuffers); // MeloNX-custom: perf\n"
+                "\n"
+                "                    if (__meloPres)\n"
+            )
+            if anchor not in text:
+                print("[warn] WindowBase.cs 主循环锚点没匹配上")
+            else:
+                text = text.replace(anchor, repl, 1)
+                stat_anchor = "                    if (_ticks >= _ticksPerFrame)\n"
+                stat_repl = (
+                    "                    long __meloT3 = Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+                    "                    FrameProfiler.Sample(__meloT0, __meloT1, __meloT2, __meloT3, __meloFifo, __meloPres);\n"
+                    "\n"
+                    + stat_anchor
+                )
+                if stat_anchor not in text:
+                    print("[warn] WindowBase.cs 统计锚点没匹配上，插桩未落全")
+                else:
+                    text = text.replace(stat_anchor, stat_repl, 1)
+                    write(path, text)
+                    print("[ok] WindowBase.cs: 主循环分阶段计时")
+
+    path = os.path.join(vk, "Window.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 Vulkan Window.cs，跳过呈现插桩")
+        return
+    text = read(path)
+    if "PresentProfiler.Sample" in text:
+        print("[info] Vulkan Window.cs 已插桩，跳过")
+        return
+
+    ok = True
+
+    a0 = "            uint nextImage = 0;\n            int semaphoreIndex"
+    r0 = (
+        "            long __meloP0 = System.Diagnostics.Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+        + a0
+    )
+    if a0 in text:
+        text = text.replace(a0, r0, 1)
+    else:
+        ok = False
+        print("[warn] Window.cs acquire 起点锚点没匹配上")
+
+    a1 = (
+        "            Image swapchainImage = _swapchainImages[nextImage];\n"
+        "\n"
+        "            _gd.FlushAllCommands();\n"
+    )
+    r1 = (
+        "            long __meloP1 = System.Diagnostics.Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+        "            Image swapchainImage = _swapchainImages[nextImage];\n"
+        "\n"
+        "            _gd.FlushAllCommands();\n"
+        "            long __meloP2 = System.Diagnostics.Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+    )
+    if a1 in text:
+        text = text.replace(a1, r1, 1)
+    else:
+        ok = False
+        print("[warn] Window.cs flush 锚点没匹配上")
+
+    a2 = (
+        "                cbs.GetFence().Wait();\n"
+        "            }\n"
+        "\n"
+        "            // TODO: Present queue.\n"
+    )
+    r2 = (
+        "                cbs.GetFence().Wait();\n"
+        "            }\n"
+        "\n"
+        "            long __meloP3 = System.Diagnostics.Stopwatch.GetTimestamp(); // MeloNX-custom: perf\n"
+        "\n"
+        "            // TODO: Present queue.\n"
+    )
+    if a2 in text:
+        text = text.replace(a2, r2, 1)
+    else:
+        ok = False
+        print("[warn] Window.cs fence 锚点没匹配上")
+
+    a3 = (
+        "            lock (_gd.QueueLock)\n"
+        "            {\n"
+        "                if (metalFxPrepared)\n"
+        "                {\n"
+        "                    _metalFxScalingFilter.Encode();\n"
+        "                }\n"
+        "\n"
+        "                _gd.SwapchainApi.QueuePresent(_gd.Queue, in presentInfo);\n"
+        "            }\n"
+        "        }\n"
+    )
+    r3 = (
+        "            lock (_gd.QueueLock)\n"
+        "            {\n"
+        "                if (metalFxPrepared)\n"
+        "                {\n"
+        "                    _metalFxScalingFilter.Encode();\n"
+        "                }\n"
+        "\n"
+        "                _gd.SwapchainApi.QueuePresent(_gd.Queue, in presentInfo);\n"
+        "            }\n"
+        "\n"
+        "            PresentProfiler.Sample(__meloP0, __meloP1, __meloP2, __meloP3, System.Diagnostics.Stopwatch.GetTimestamp());\n"
+        "        }\n"
+    )
+    if a3 in text:
+        text = text.replace(a3, r3, 1)
+    else:
+        ok = False
+        print("[warn] Window.cs QueuePresent 锚点没匹配上")
+
+    if ok:
+        write(path, text)
+        print("[ok] Vulkan Window.cs: 呈现分阶段计时")
+    else:
+        print("[warn] Vulkan Window.cs 插桩不完整，文件保持原样")
+
+
 def main():
     if len(sys.argv) < 2:
-        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6]")
+        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7]")
         return 2
     root = sys.argv[1]
     level = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -1259,6 +1608,8 @@ def main():
     if level >= 6:
         patch_thread_monitor(root)         # H 线程 CPU/QoS 采样 + 发射线程 QoS 提升
         patch_mvk_diag(root)               # I MVK 环境变量/最终配置落盘诊断
+    if level >= 7:
+        patch_frame_profiler(root)         # J 主循环/呈现分阶段计时（测量版 v6）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
