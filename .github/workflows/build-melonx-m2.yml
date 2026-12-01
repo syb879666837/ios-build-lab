@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       patch_level:
-        description: "补丁级别：1=只降部署目标；2=+性能默认值；3=+QoS/ILC 全家桶"
+        description: "补丁级别：1=只降部署目标；2=+性能默认值；3=+QoS/ILC；4=+HV解锁+ClipDistance修复(默认)"
         required: false
-        default: "3"
+        default: "4"
 
 concurrency:
   group: melonx-${{ github.ref }}
@@ -27,10 +27,13 @@ env:
   DOTNET_NOLOGO: "1"
   XCODE_PROJECT: src/MeloNX/MeloNX.xcodeproj
   XCODE_SCHEME: MeloNX
-  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '3' }}
+  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '4' }}
   # 上游 flyingsquirrel0419/MeloNX-iOS（MeloNX 2.7 官方源 + 多点触控修复）
   SRC_REPO: https://github.com/flyingsquirrel0419/MeloNX-iOS.git
   SRC_REF: main
+  # MoltenVK 官方 v1.4.2（Vulkan->Metal 翻译层，KhronosGroup 官方发布）
+  MVK_URL: https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+  MVK_SHA256: ""
 
 jobs:
   build:
@@ -53,6 +56,34 @@ jobs:
         run: |
           set -euo pipefail
           python3 patch_melonx.py src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
+
+      - name: Upgrade MoltenVK to official v1.4.2
+        working-directory: src
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/mvk.tar "$MVK_URL"
+          mkdir -p /tmp/mvk && tar -xf /tmp/mvk.tar -C /tmp/mvk
+          NEW="$(find /tmp/mvk -name 'libMoltenVK.dylib' -path '*ios-arm64*' | head -n 1)"
+          [ -n "$NEW" ] || { echo "::error::libMoltenVK.dylib not found in MoltenVK-ios.tar"; exit 1; }
+          lipo -info "$NEW"
+          # 目标：MeloNX.app 里的 MoltenVK（可能是 .app/Frameworks/libMoltenVK.dylib，也可能在静态链接表里）
+          DEST="src/MeloNX/MeloNX/Dependencies/Dynamic Libraries/libMoltenVK.dylib"
+          FOUND="$(find src/MeloNX -name 'libMoltenVK.dylib' | head -n 1)"
+          if [ -n "$FOUND" ]; then
+            DEST="$FOUND"
+            cp "$NEW" "$DEST"
+            echo "[ok] MoltenVK -> v1.4.2 at $DEST"
+            ls -la "$DEST"
+          else
+            # 找 Xcode 工程引用的 MoltenVK（framework 或包）
+            FWORK="$(find src -name 'MoltenVK.framework' -type d | head -n 1)"
+            if [ -n "$FWORK" ]; then
+              cp "$NEW" "$FWORK/libMoltenVK.dylib"
+              echo "[ok] MoltenVK framework -> v1.4.2 at $FWORK"
+            else
+              echo "::warning::MeloNX 未单独携带 MoltenVK（静态链接或包管理），跳过替换"
+            fi
+          fi
 
       - name: Select Xcode
         run: |
