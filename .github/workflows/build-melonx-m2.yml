@@ -1,0 +1,211 @@
+name: Build MeloNX M2-custom IPA
+
+# 在 GitHub 免费 macOS runner 上编译 MeloNX（MeloNX 2.7 官方源）M2 定制版。
+# 只从上游拉源码，只产出 IPA，不改上游任何东西。
+# 优化点：部署目标 16.0、shader 缓存开、纹理不重压缩、异步 shader、
+# 模拟线程最高 QoS、NativeAOT Speed、Swift -O（上游 CI 用 -Onone，纯属浪费）。
+
+on:
+  push:
+    branches: [melonx-build]
+  workflow_dispatch:
+    inputs:
+      patch_level:
+        description: "补丁级别：1=只降部署目标；2=+性能默认值；3=+QoS/ILC 全家桶"
+        required: false
+        default: "3"
+
+concurrency:
+  group: melonx-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  XCODE_PROJECT: src/MeloNX/MeloNX.xcodeproj
+  XCODE_SCHEME: MeloNX
+  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '3' }}
+  # 上游 flyingsquirrel0419/MeloNX-iOS（MeloNX 2.7 官方源 + 多点触控修复）
+  SRC_REPO: https://github.com/flyingsquirrel0419/MeloNX-iOS.git
+  SRC_REF: main
+
+jobs:
+  build:
+    name: Build IPA (M2 custom)
+    # 上游注明 MeloNX 2.7 用了 iOS 27 SDK API 和新 Swift 特性，需要 Xcode 27
+    runs-on: xcode-27
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout our repo
+        uses: actions/checkout@v4
+
+      - name: Clone upstream MeloNX 2.7
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SRC_REF" "$SRC_REPO" src
+          git -C src log --oneline -1 | tee build-upstream-commit.txt
+
+      - name: Apply M2 patches
+        run: |
+          set -euo pipefail
+          python3 patch_melonx.py src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: src/global.json
+
+      # 上游 CI 同款：LibHac 预发布 feed 兜底（feed 挪过窝，三个候选 + 本地编译兜底）
+      - name: Select LibHac feed
+        working-directory: src
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/.*Include="Ryujinx.LibHac" Version="\([^"]*\)".*/\1/p' Directory.Packages.props)"
+          for feed in \
+            "https://starforgejo.dev/api/packages/Ryulynx/nuget" \
+            "https://git.ryujinx.app/api/packages/projects/nuget" \
+            "https://git.ryujinx.app/api/packages/ryubing/nuget"
+          do
+            if curl -fsSL -m 30 "$feed/registration/ryujinx.libhac/index.json" | grep -q "\"$version\""; then
+              echo "Using $feed for Ryujinx.LibHac $version"
+              sed -i '' "s#<add key=\"LibHacAlpha\" value=\"[^\"]*\"#<add key=\"LibHacAlpha\" value=\"$feed/index.json\"#" nuget.config
+              exit 0
+            fi
+          done
+          echo "Building Ryujinx.LibHac $version from source"
+          git clone -q https://starforgejo.dev/archive/LibHac_Ryubing.git "$RUNNER_TEMP/libhac"
+          git -C "$RUNNER_TEMP/libhac" checkout -q "$LIBHAC_COMMIT"
+          (cd "$RUNNER_TEMP/libhac" && ./build.sh Codegen)
+          test -f "$RUNNER_TEMP/libhac/src/LibHac/Common/ResultNameResolver.Generated.cs"
+          dotnet pack "$RUNNER_TEMP/libhac/src/LibHac/LibHac.csproj" -c Release -p:Version="$version" -o "$RUNNER_TEMP/libhac-feed"
+          sed -i '' "s#<add key=\"LibHacAlpha\" value=\"[^\"]*\"#<add key=\"LibHacAlpha\" value=\"$RUNNER_TEMP/libhac-feed\"#" nuget.config
+        env:
+          LIBHAC_COMMIT: 23e402ebb6dedc517e34a98a033078dc0f6fd478
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('src/Directory.Packages.props', 'src/**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Toolchain info
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version 2>/dev/null || true
+          dotnet --version
+
+      - name: Build Ryujinx.Library (NativeAOT ios-arm64, Speed)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          dotnet publish src/Ryujinx.Library \
+            -c Release \
+            -r ios-arm64 \
+            --self-contained true \
+            -p:ExtraDefineConstants=DISABLE_UPDATER \
+            -p:IlcOptimizationPreference=Speed \
+            2>&1 | tee ../build-core.log
+          DYLIB="$(find src/Ryujinx.Library/bin -path '*ios-arm64*native*Ryujinx.Library.dylib' -type f | head -n 1)"
+          [ -n "$DYLIB" ] || { echo "::error::Ryujinx.Library.dylib not produced"; exit 1; }
+          echo "Core dylib: $DYLIB"
+          lipo -info "$DYLIB"
+
+      - name: Resolve Swift packages
+        working-directory: src
+        run: |
+          set -euo pipefail
+          xcodebuild -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME" -resolvePackageDependencies
+
+      - name: Build unsigned app (Release, Swift -O)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          base_version="$(sed -n 's/.*MARKETING_VERSION = \([0-9.]*\);/\1/p' "$XCODE_PROJECT/project.pbxproj" | head -n 1)"
+          echo "Base version: $base_version"
+          xcodebuild build \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -skipMacroValidation -skipPackagePluginValidation \
+            SWIFT_OPTIMIZATION_LEVEL=-O \
+            SWIFT_COMPILATION_MODE=wholemodule \
+            GCC_OPTIMIZATION_LEVEL=3 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="2.7.$GITHUB_RUN_NUMBER" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            2>&1 | tee ../build-xcode.log
+
+      - name: Package ad-hoc signed IPA (TrollStore ready)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          [ -d "$APP_PATH" ] || { echo "::error::No .app produced"; exit 1; }
+          [ -f "$APP_PATH/Frameworks/Ryujinx.Library.dylib" ] || { echo "::error::Core dylib missing in .app"; exit 1; }
+          mkdir -p build/ipa/Payload
+          app="build/ipa/Payload/$(basename "$APP_PATH")"
+          ditto "$APP_PATH" "$app"
+
+          # 给 dylib/framework 和 appex 嵌 entitlements（TrollStore 重签会带上）
+          find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -print0 |
+            xargs -0 -n 1 codesign --force --sign - --timestamp=none
+          for appex in "$app"/PlugIns/*.appex; do
+            codesign --force --sign - --timestamp=none \
+              --entitlements src/MeloNX/MeloNXRamDonor/MeloNXRamDonor.entitlements "$appex"
+          done
+          codesign --force --sign - --timestamp=none \
+            --entitlements src/MeloNX/MeloNX/MeloNX.entitlements "$app"
+          codesign --verify --deep --strict "$app"
+
+          # 验收：arm64 + entitlements 在
+          lipo -info "$app/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
+          ent="$(codesign -d --entitlements - --xml "$app" 2>/dev/null | plutil -p -)"
+          echo "$ent"
+          grep -q 'com.apple.developer.kernel.increased-memory-limit' <<< "$ent"
+
+          (cd build/ipa && zip -qry "MeloNX-M2-custom.ipa" Payload)
+          du -sh build/ipa/MeloNX-M2-custom.ipa
+          cp src/MeloNX/MeloNX/MeloNX.entitlements build/ipa/MeloNX-signing-entitlements.plist
+
+      - name: Upload IPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: melonx-m2-ipa
+          path: src/build/ipa/MeloNX-M2-custom.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: melonx-m2-build-logs
+          path: |
+            build-core.log
+            build-xcode.log
+            src/patch.log
+            build-upstream-commit.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
