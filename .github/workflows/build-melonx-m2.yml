@@ -57,6 +57,23 @@ jobs:
           set -euo pipefail
           python3 patch_melonx.py src/src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
 
+      - name: Snapshot patched source
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p build/src-snapshot
+          find src -type f \( -name '*.cs' -o -name '*.swift' -o -name '*.csproj' -o -name '*.sln' -o -name '*.props' -o -name '*.targets' -o -name '*.plist' -o -name '*.entitlements' -o -name '*.pbxproj' -o -name '*.xcconfig' -o -name '*.metal' -o -name '*.yml' \) -not -path '*/.git/*' | tar -czf build/src-snapshot/MeloNX-src.tar.gz -T -
+          du -sh build/src-snapshot/MeloNX-src.tar.gz
+
+      - name: Upload source snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: melonx-src
+          path: build/src-snapshot/MeloNX-src.tar.gz
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Upgrade MoltenVK to official v1.4.2
         working-directory: src
         run: |

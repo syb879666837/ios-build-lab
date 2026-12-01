@@ -1176,6 +1176,49 @@ def patch_thread_monitor(root):
         print("[warn] KernelContext StartPreemptionThread 锚点没匹配上")
 
 
+M2_MVK_DIAG_MARK = f"{MARK}: mvk-diag"
+
+
+def patch_mvk_diag(root):
+    """记录 MVK 环境变量与最终配置到 app 沙盒 tmp/mvkdiag.txt（幂等）。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Vulkan", "MoltenVK", "MVKInitialization.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 MVKInitialization.cs，跳过 MVK 诊断")
+        return
+    text = read(path)
+    if M2_MVK_DIAG_MARK in text:
+        print("[info] MVKInitialization.cs 已有 MVK 诊断，跳过")
+        return
+    anchor = "vkGetMoltenVKConfigurationMVK(nint.Zero, out MVKConfiguration config, configSize);"
+    if anchor not in text:
+        print("[warn] 没找到 vkGetMoltenVKConfigurationMVK 锚点，跳过 MVK 诊断")
+        return
+    diag_block = '''
+            // __MARK__
+            try
+            {
+                static string Env(string k) => Environment.GetEnvironmentVariable(k) ?? "(unset)";
+                string line = "env USE_AB=" + Env("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS")
+                    + " LOGLVL=" + Env("MVK_CONFIG_LOG_LEVEL")
+                    + " FAST_MATH=" + Env("MELONX_METAL_FAST_MATH")
+                    + " MAXCB=" + Env("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE")
+                    + " PREFILL=" + Env("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS")
+                    + " PREALLOC=" + Env("MVK_CONFIG_PREALLOCATE_DESCRIPTORS")
+                    + " PRESENT_CB=" + Env("MVK_CONFIG_PRESENT_WITH_COMMAND_BUFFER")
+                    + " | cfg UseAB=" + config.UseMetalArgumentBuffers
+                    + " SyncQ=" + config.SynchronousQueueSubmits
+                    + " PresentCB=" + config.PresentWithCommandBuffer
+                    + " MaxCB=" + config.MaxActiveMetalCommandBuffersPerQueue
+                    + " FastMath=" + config.FastMathEnabled;
+                System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mvkdiag.txt"), line + "\\n");
+            }
+            catch { }
+'''.replace("__MARK__", M2_MVK_DIAG_MARK)
+    text = text.replace(anchor, anchor + "\n" + diag_block, 1)
+    write(path, text)
+    print("[ok] MVKInitialization.cs: MVK 诊断写沙盒 tmp/mvkdiag.txt")
+
+
 def main():
     if len(sys.argv) < 2:
         print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6]")
@@ -1215,6 +1258,7 @@ def main():
         patch_m2_defaults(root)            # G7 新装默认 0.5x/MetalFX/关各向异性
     if level >= 6:
         patch_thread_monitor(root)         # H 线程 CPU/QoS 采样 + 发射线程 QoS 提升
+        patch_mvk_diag(root)               # I MVK 环境变量/最终配置落盘诊断
     print("\n=== 补丁脚本结束 ===")
     return 0
 
