@@ -68,7 +68,7 @@ def patch_deployment_target(root):
 
 def patch_options_defaults(root):
     """Options.swift 的性能默认值。带标记防重复。"""
-    path = os.path.join(root, "src", "MeloNX", "MeloNX", "Core", "Models", "Options", "Options.swift")
+    path = os.path.join(root, "MeloNX", "MeloNX", "Core", "Models", "Options", "Options.swift")
     if not os.path.isfile(path):
         print("[warn] 没找到 Options.swift，跳过默认值补丁")
         return
@@ -106,7 +106,7 @@ def patch_options_defaults(root):
 
 def patch_thread_qos(root):
     """模拟主线程 QoS -> USER_INTERACTIVE（M2 性能核）。幂等。"""
-    path = os.path.join(root, "src", "MeloNX", "MeloNX", "Core", "RyujinxController.swift")
+    path = os.path.join(root, "MeloNX", "MeloNX", "Core", "RyujinxController.swift")
     if not os.path.isfile(path):
         print("[warn] 没找到 RyujinxController.swift，跳过 QoS 补丁")
         return
@@ -137,7 +137,7 @@ def patch_thread_qos(root):
 
 def patch_ilc_speed(root):
     """Ryujinx.Library NativeAOT 编译加 Speed 优先。幂等。"""
-    path = os.path.join(root, "src", "Ryujinx.Library", "Ryujinx.Library.csproj")
+    path = os.path.join(root, "Ryujinx.Library", "Ryujinx.Library.csproj")
     if not os.path.isfile(path):
         print("[info] 没找到 Ryujinx.Library.csproj（workflow 命令行也会传 Ilc 参数），跳过")
         return
@@ -161,7 +161,7 @@ HV_DIR_MARKER = f"{MARK}: hv-ios-unlock"
 
 
 def _hv_files(root):
-    hvdir = os.path.join(root, "src", "Ryujinx.Cpu", "AppleHv")
+    hvdir = os.path.join(root, "Ryujinx.Cpu", "AppleHv")
     out = []
     if os.path.isdir(hvdir):
         for dirpath, dirnames, filenames in os.walk(hvdir):
@@ -205,7 +205,7 @@ def patch_hv_ios_unlock(root):
 
 def patch_factory_ios(root):
     """E2: ArmProcessContextFactory.cs 的 IsMacOS() || IsIOS()（CPU 引擎选择处，根刀）。"""
-    path = os.path.join(root, "src", "Ryujinx.HLE", "HOS", "ArmProcessContextFactory.cs")
+    path = os.path.join(root, "Ryujinx.HLE", "HOS", "ArmProcessContextFactory.cs")
     if not os.path.isfile(path):
         print("[warn] 没找到 ArmProcessContextFactory.cs，跳过")
         return
@@ -225,7 +225,7 @@ def patch_factory_ios(root):
 
 def patch_library_hv(root):
     """E3: Ryujinx.Library/Library.cs 的 appleHV 强制 IOS=false 分支去掉。"""
-    path = os.path.join(root, "src", "Ryujinx.Library", "Library.cs")
+    path = os.path.join(root, "Ryujinx.Library", "Library.cs")
     if not os.path.isfile(path):
         print("[warn] 没找到 Library.cs，跳过")
         return
@@ -261,7 +261,7 @@ def patch_library_hv(root):
 
 def patch_options_hv_default(root):
     """E4: Options.swift useHypervisor 默认 true。"""
-    path = os.path.join(root, "src", "MeloNX", "MeloNX", "Core", "Models", "Options", "Options.swift")
+    path = os.path.join(root, "MeloNX", "MeloNX", "Core", "Models", "Options", "Options.swift")
     if not os.path.isfile(path):
         print("[warn] 没找到 Options.swift，跳过 HV 默认值")
         return
@@ -281,7 +281,7 @@ def patch_options_hv_default(root):
 
 def patch_entitlements_hv(root):
     """E5: MeloNX.entitlements 加 hypervisor 权限（TrollStore 重签时生效）。"""
-    path = os.path.join(root, "src", "MeloNX", "MeloNX", "MeloNX.entitlements")
+    path = os.path.join(root, "MeloNX", "MeloNX", "MeloNX.entitlements")
     if not os.path.isfile(path):
         print("[warn] 没找到 MeloNX.entitlements，跳过")
         return
@@ -325,7 +325,10 @@ def _patch_clip_file(path, rel, is_vertex):
     if n_indent:
         text = text.replace(old, new)
         changes += n_indent
-    # 2) 只有 VertexToCompute 需要：DiscardOutputAccess 方法本体 + 自己内部 Invalid output 分支
+    # 2) 只有 VertexToCompute 需要：DiscardOutputAccess 方法本体（插在 class 结尾前最稳——
+    #    用文件里最后一个方法定义行 GenerateVertexOffset 前插也行，但注意：上面 step1 已经
+    #    在 text 里替换过，此时 text 里已含 DiscardOutputAccess 调用，直接搜 "DiscardOutputAccess" 
+    #    判断会误判"已打过"，必须先记 flag）
     if is_vertex:
         anchor = "        private static Operand GenerateVertexOffset(ResourceManager resourceManager, LinkedListNode<INode> node, int location, int component)\n"
         method = (
@@ -345,9 +348,13 @@ def _patch_clip_file(path, rel, is_vertex):
             "            return node.List.AddBefore(node, new Operation(Instruction.Copy, dest, Const(0)));\n"
             "        }\n\n"
         )
-        if anchor in text and "DiscardOutputAccess" not in text:
+        # 判断方法本体是否已存在（不能用 "DiscardOutputAccess" in text——step1 的调用也含这个词）
+        has_method = "internal static LinkedListNode<INode> DiscardOutputAccess" in text
+        if anchor in text and not has_method:
             text = text.replace(anchor, method + anchor, 1)
             changes += 1
+        elif has_method:
+            pass  # 方法已在，只补了调用也 OK
     if changes:
         write(path, text)
         print(f"[ok] {rel}: ClipDistance 修复 {changes} 处")
@@ -357,8 +364,8 @@ def _patch_clip_file(path, rel, is_vertex):
 
 def patch_clipdistance(root):
     """F: 移植 lucasmrd 的 vertex/geometry-as-compute 输出访问修复。"""
-    v = os.path.join(root, "src", "Ryujinx.Graphics.Shader", "Translation", "Transforms", "VertexToCompute.cs")
-    g = os.path.join(root, "src", "Ryujinx.Graphics.Shader", "Translation", "Transforms", "GeometryToCompute.cs")
+    v = os.path.join(root, "Ryujinx.Graphics.Shader", "Translation", "Transforms", "VertexToCompute.cs")
+    g = os.path.join(root, "Ryujinx.Graphics.Shader", "Translation", "Transforms", "GeometryToCompute.cs")
     if os.path.isfile(v):
         _patch_clip_file(v, "VertexToCompute.cs", is_vertex=True)
     else:
