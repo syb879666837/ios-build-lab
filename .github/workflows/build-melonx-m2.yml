@@ -55,7 +55,7 @@ jobs:
       - name: Apply M2 patches
         run: |
           set -euo pipefail
-          python3 patch_melonx.py src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
+          python3 patch_melonx.py src/src "$PATCH_LEVEL" 2>&1 | tee src/patch.log
 
       - name: Upgrade MoltenVK to official v1.4.2
         working-directory: src
