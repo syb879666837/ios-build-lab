@@ -66,22 +66,21 @@ jobs:
           NEW="$(find /tmp/mvk -name 'libMoltenVK.dylib' -path '*ios-arm64*' | head -n 1)"
           [ -n "$NEW" ] || { echo "::error::libMoltenVK.dylib not found in MoltenVK-ios.tar"; exit 1; }
           lipo -info "$NEW"
-          # 目标：MeloNX.app 里的 MoltenVK（可能是 .app/Frameworks/libMoltenVK.dylib，也可能在静态链接表里）
-          DEST="src/MeloNX/MeloNX/Dependencies/Dynamic Libraries/libMoltenVK.dylib"
-          FOUND="$(find src/MeloNX -name 'libMoltenVK.dylib' | head -n 1)"
-          if [ -n "$FOUND" ]; then
-            DEST="$FOUND"
+          # 实测路径：src/MeloNX/MeloNX/Dependencies/libMoltenVK.dylib（pbxproj 引用 Dependencies/libMoltenVK.dylib）
+          DEST="src/MeloNX/MeloNX/Dependencies/libMoltenVK.dylib"
+          if [ -f "$DEST" ]; then
             cp "$NEW" "$DEST"
-            echo "[ok] MoltenVK -> v1.4.2 at $DEST"
+            echo "[ok] MoltenVK -> v1.4.2"
             ls -la "$DEST"
+            shasum -a 256 "$DEST"
           else
-            # 找 Xcode 工程引用的 MoltenVK（framework 或包）
-            FWORK="$(find src -name 'MoltenVK.framework' -type d | head -n 1)"
-            if [ -n "$FWORK" ]; then
-              cp "$NEW" "$FWORK/libMoltenVK.dylib"
-              echo "[ok] MoltenVK framework -> v1.4.2 at $FWORK"
+            echo "::warning::libMoltenVK.dylib 不在 Dependencies/（上游挪窝了），找全仓库兜底"
+            FOUND="$(find src/MeloNX -name 'libMoltenVK.dylib' -type f | head -n 1)"
+            if [ -n "$FOUND" ]; then
+              cp "$NEW" "$FOUND"
+              echo "[ok] MoltenVK -> v1.4.2 at $FOUND"
             else
-              echo "::warning::MeloNX 未单独携带 MoltenVK（静态链接或包管理），跳过替换"
+              echo "::warning::MeloNX 未携带 MoltenVK，跳过"
             fi
           fi
 
