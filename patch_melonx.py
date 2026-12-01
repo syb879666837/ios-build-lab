@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MeloNX M2 定制补丁脚本 v2（在云端 runner 上执行，只改克隆下来的副本）。
+"""MeloNX M2 定制补丁脚本 v3（在云端 runner 上执行，只改克隆下来的副本）。
 
 目标：iPad Pro M2 8GB / iPadOS 16.6 / TrollStore。
 设计原则：任何一处没找到都不许让构建失败，只 warning；所有改动幂等（带标记）。
@@ -17,6 +17,12 @@ v2 大改翻译层（治本）：
      - VertexToCompute.cs / GeometryToCompute.cs：Invalid output 分支加 DiscardOutputAccess
      - VertexToCompute.cs：新增 DiscardOutputAccess 方法
   （v1 的 A-D 保留：部署目标 16.0、性能默认值、QoS、ILC Speed）
+
+v3 级别 5“M2 硬改”（跳过死掉的 HV，补回性能）：
+  G1 翻译线程 8 核 1->2；G2 shader 编译 worker 8 核 3->4；
+  G3 纹理缓存 768->1024 MiB（除数 8->7）；G4 buffer 缓存 768->896 MiB（除数 12->10）；
+  G5 JIT 代码缓存 256->512 MiB；G6 MoltenVK 每队列 command buffer 32->64；
+  G7 新装默认 0.5x + MetalFX + 关各向异性 + 跳过文件校验。
 """
 import os
 import re
@@ -376,9 +382,161 @@ def patch_clipdistance(root):
         print("[warn] 没找到 GeometryToCompute.cs，跳过")
 
 
+# ---------- v3：M2 硬改（级别 5，全部带 m2-hard 标记，幂等） ----------
+
+M2_MARK = f"{MARK}: m2-hard"
+
+
+def _replace_once(path, old, new, desc, probe=None):
+    """单行精确替换；old 不在但 probe 在就当作已打过。"""
+    text = read(path)
+    if old in text:
+        write(path, text.replace(old, new, 1))
+        print(f"[ok] {desc}")
+        return True
+    if probe and probe in text:
+        print(f"[info] {desc} 已打过，跳过")
+    else:
+        print(f"[warn] {desc} 锚点没匹配上")
+    return False
+
+
+def patch_translator_threads(root):
+    """G1：后台翻译线程 8 核 1 -> 2（公式 (n-6)/3 -> (n-4)/2）。"""
+    path = os.path.join(root, "ARMeilleure", "Translation", "Translator.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 Translator.cs，跳过翻译线程补丁")
+        return
+    _replace_once(
+        path,
+        "int unboundedThreadCount = Math.Max(1, (Environment.ProcessorCount - 6) / 3);",
+        f"int unboundedThreadCount = Math.Max(1, (Environment.ProcessorCount - 4) / 2);  // {M2_MARK}-translator",
+        "Translator.cs: 后台翻译线程 8 核 1->2",
+        f"{M2_MARK}-translator",
+    )
+
+
+def patch_compile_workers(root):
+    """G2：shader/pipeline 后台编译 worker 8 核 3 -> 4（>=8 核才加）。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Vulkan", "BackgroundCompilationScheduler.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 BackgroundCompilationScheduler.cs，跳过编译线程补丁")
+        return
+    old = "return Math.Clamp((Environment.ProcessorCount - 2) / 2, 1, 3);"
+    new = (
+        "return Environment.ProcessorCount >= 8\n"
+        "                ? 4\n"
+        "                : Math.Clamp((Environment.ProcessorCount - 2) / 2, 1, 3);"
+        f"  // {M2_MARK}-shader-workers"
+    )
+    _replace_once(
+        path, old, new,
+        "BackgroundCompilationScheduler: 8 核编译 worker 3->4",
+        f"{M2_MARK}-shader-workers",
+    )
+
+
+def patch_texture_cache(root):
+    """G3：纹理缓存上限 768->1024 MiB，受限内存除数 8->7。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Gpu", "Image", "AutoDeleteCache.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 AutoDeleteCache.cs，跳过纹理缓存补丁")
+        return
+    _replace_once(
+        path,
+        "private const ulong MaxUnifiedTextureSizeCapacity = 768 * MiB;",
+        f"private const ulong MaxUnifiedTextureSizeCapacity = 1024 * MiB;  // {M2_MARK}-texture",
+        "AutoDeleteCache: 纹理缓存上限 768->1024 MiB",
+        f"{M2_MARK}-texture",
+    )
+    _replace_once(
+        path,
+        "private const int ConstrainedMemoryDivisor = 8;",
+        f"private const int ConstrainedMemoryDivisor = 7;  // {M2_MARK}-texture",
+        "AutoDeleteCache: 受限内存除数 8->7",
+        f"{M2_MARK}-texture",
+    )
+
+
+def patch_buffer_cache(root):
+    """G4：buffer 缓存上限 768->896 MiB，受限内存除数 12->10。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Gpu", "Memory", "BufferCache.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 BufferCache.cs，跳过 buffer 缓存补丁")
+        return
+    _replace_once(
+        path,
+        "private const ulong MaxUnifiedBufferBytes = 768 * MiB;",
+        f"private const ulong MaxUnifiedBufferBytes = 896 * MiB;  // {M2_MARK}-buffer",
+        "BufferCache: 上限 768->896 MiB",
+        f"{M2_MARK}-buffer",
+    )
+    _replace_once(
+        path,
+        "private const int ConstrainedMemoryDivisor = 12;",
+        f"private const int ConstrainedMemoryDivisor = 10;  // {M2_MARK}-buffer",
+        "BufferCache: 受限内存除数 12->10",
+        f"{M2_MARK}-buffer",
+    )
+
+
+def patch_jit_cache(root):
+    """G5：JIT 代码缓存 256->512 MiB（虚拟预留，按需提交）。"""
+    path = os.path.join(root, "ARMeilleure", "Translation", "Cache", "JitCache.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 JitCache.cs，跳过 JIT 缓存补丁")
+        return
+    _replace_once(
+        path,
+        "private const int CacheSize = 256 * 1024 * 1024;",
+        f"private const int CacheSize = 512 * 1024 * 1024;  // {M2_MARK}-jit",
+        "JitCache: 256->512 MiB",
+        f"{M2_MARK}-jit",
+    )
+
+
+def patch_mvk_tuning(root):
+    """G6：MoltenVK 每队列在飞 command buffer 32 -> 64。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Vulkan", "MoltenVK", "MVKInitialization.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 MVKInitialization.cs，跳过 MoltenVK 补丁")
+        return
+    _replace_once(
+        path,
+        "private const uint MaxActiveMetalCommandBuffersPerQueue = 32;",
+        f"private const uint MaxActiveMetalCommandBuffersPerQueue = 64;  // {M2_MARK}-mvk",
+        "MVKInitialization: command buffers/queue 32->64",
+        f"{M2_MARK}-mvk",
+    )
+
+
+def patch_m2_defaults(root):
+    """G7：新装默认值对齐 M2 性能档（0.5x + MetalFX + 关各向异性 + 跳过文件校验）。"""
+    path = os.path.join(root, "MeloNX", "MeloNX", "Core", "Models", "Options", "Options.swift")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 Options.swift，跳过 M2 默认值补丁")
+        return
+    pairs = [
+        ("var disableFsIntegrityChecks: Bool = false",
+         f"var disableFsIntegrityChecks: Bool = true  // {M2_MARK}-defaults",
+         "Options.swift: disableFsIntegrityChecks 默认 true"),
+        ("var resScale: Float = 1.0",
+         f"var resScale: Float = 0.5  // {M2_MARK}-defaults",
+         "Options.swift: resScale 默认 0.5"),
+        ("var maxAnisotropy: Float = -1.0",
+         f"var maxAnisotropy: Float = 0.0  // {M2_MARK}-defaults",
+         "Options.swift: maxAnisotropy 默认 0"),
+        ("var scalingFilter: ScalingFilter = .bilinear",
+         f"var scalingFilter: ScalingFilter = .metalFx  // {M2_MARK}-defaults",
+         "Options.swift: scalingFilter 默认 MetalFX"),
+    ]
+    for old, new, desc in pairs:
+        _replace_once(path, old, new, desc, f"{M2_MARK}-defaults")
+
+
 def main():
     if len(sys.argv) < 2:
-        print("用法: patch_melonx.py <src> [级别 1|2|3|4]")
+        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5]")
         return 2
     root = sys.argv[1]
     level = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -386,7 +544,7 @@ def main():
         print(f"[error] 目录不存在: {root}")
         return 1
 
-    print(f"=== MeloNX M2 补丁 v2，级别 {level}，源码 {root} ===")
+    print(f"=== MeloNX M2 补丁 v3，级别 {level}，源码 {root} ===")
     patch_deployment_target(root)          # A：级别 1 就有（装得上是底线）
     if level >= 2:
         patch_options_defaults(root)       # B
@@ -394,14 +552,25 @@ def main():
         patch_thread_qos(root)             # C
         patch_ilc_speed(root)              # D
     if level >= 4:
-        # E：翻译层大改——Hypervisor 虚拟化直通（尼尔单核卡顿的根刀）
-        patch_hv_ios_unlock(root)          # E1
-        patch_factory_ios(root)            # E2
-        patch_library_hv(root)             # E3
-        patch_options_hv_default(root)     # E4
-        patch_entitlements_hv(root)        # E5
-        # F：shader 翻译层——ClipDistance/VAC 输出访问修复（闪屏根刀）
+        if level == 4:
+            # E：翻译层大改——Hypervisor 虚拟化直通（仅级别 4 保留。
+            # 级别 5 起跳过：iOS 16.6 实测没有 Hypervisor.framework，这套补丁是死代码）
+            patch_hv_ios_unlock(root)          # E1
+            patch_factory_ios(root)            # E2
+            patch_library_hv(root)             # E3
+            patch_options_hv_default(root)     # E4
+            patch_entitlements_hv(root)        # E5
+        # F：shader 翻译层——ClipDistance/VAC 输出访问修复（闪屏根刀，所有级别保留）
         patch_clipdistance(root)
+    if level >= 5:
+        # G：M2 硬改——把第 4 级保守选择丢掉的性能补回来
+        patch_translator_threads(root)     # G1 翻译线程 1->2
+        patch_compile_workers(root)        # G2 编译 worker 3->4
+        patch_texture_cache(root)          # G3 纹理缓存 768->1024 MiB
+        patch_buffer_cache(root)           # G4 buffer 缓存 768->896 MiB
+        patch_jit_cache(root)              # G5 JIT 缓存 256->512 MiB
+        patch_mvk_tuning(root)             # G6 每队列 command buffer 32->64
+        patch_m2_defaults(root)            # G7 新装默认 0.5x/MetalFX/关各向异性
     print("\n=== 补丁脚本结束 ===")
     return 0
 
