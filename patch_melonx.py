@@ -1568,9 +1568,515 @@ def patch_frame_profiler(root):
         print("[warn] Vulkan Window.cs 插桩不完整，文件保持原样")
 
 
+M2_PIPE_MARK = f"{MARK}: pipe-profiler"
+
+PROCPROFILER_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+
+namespace Ryujinx.HLE
+{
+    /// <summary>
+    /// MeloNX-custom: proc-profiler.
+    /// Breaks ProcessFrame into stages (shader cache queue / pre-frame / GPFIFO dispatch)
+    /// and appends one line per wall second to Documents/logs/proctime.log.
+    /// </summary>
+    internal static class ProcProfiler
+    {
+        private const string Marker = "MeloNX-custom: proc-profiler";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _frames;
+        private static long _misc;
+        private static long _shader;
+        private static long _pre;
+        private static long _dispatch;
+        private static long _deferred;
+        private static long _fetch;
+        private static long _process;
+        private static long _buffers;
+        private static long _words;
+
+        public static void Sample(
+            long misc, long shader, long pre, long dispatch,
+            long deferred, long fetch, long process, long buffers, long words)
+        {
+            _frames++;
+            _misc += misc;
+            _shader += shader;
+            _pre += pre;
+            _dispatch += dispatch;
+            _deferred += deferred;
+            _fetch += fetch;
+            _process += process;
+            _buffers += buffers;
+            _words += words;
+
+            long now = _wall.ElapsedTicks;
+            if (now - _lastFlush < Stopwatch.Frequency)
+            {
+                return;
+            }
+
+            double ms = 1000.0 / Stopwatch.Frequency;
+            string line = string.Format(
+                "{0:HH:mm:ss.fff} {1} wall={2:F0}ms frames={3} misc={4:F0}ms shaderQ={5:F0}ms pre={6:F0}ms dispatch={7:F0}ms deferred={8:F0}ms fetch={9:F0}ms process={10:F0}ms buffers={11} kwords={12:F1}",
+                DateTime.UtcNow, Marker, (now - _lastFlush) * ms, _frames,
+                _misc * ms, _shader * ms, _pre * ms, _dispatch * ms,
+                _deferred * ms, _fetch * ms, _process * ms, _buffers, _words / 1000.0);
+
+            _lastFlush = now;
+            _frames = 0;
+            _misc = 0;
+            _shader = 0;
+            _pre = 0;
+            _dispatch = 0;
+            _deferred = 0;
+            _fetch = 0;
+            _process = 0;
+            _buffers = 0;
+            _words = 0;
+
+            try
+            {
+                if (_path == null)
+                {
+                    string home = Environment.GetEnvironmentVariable("HOME");
+                    _path = string.IsNullOrEmpty(home)
+                        ? Path.Combine(Path.GetTempPath(), "proctime.log")
+                        : Path.Combine(home, "Documents", "logs", "proctime.log");
+                    string dir = Path.GetDirectoryName(_path);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                }
+                lock (_lock)
+                {
+                    File.AppendAllText(_path, line + "\n");
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+'''
+
+PIPEPROFILER_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// MeloNX-custom: pipe-profiler.
+    /// Measures command buffer pool pressure (rent waits = GPU back-pressure),
+    /// queue submit cost, and draw call volume. Appends one line per wall second
+    /// to Documents/logs/pipetime.log.
+    /// </summary>
+    internal static class PipeProfiler
+    {
+        private const string Marker = "MeloNX-custom: pipe-profiler";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _rents;
+        private static long _rentWaits;
+        private static long _rentWaitTicks;
+        private static long _submits;
+        private static long _submitTicks;
+        private static long _maxInUse;
+
+        public static void Rent(long waitTicks)
+        {
+            Interlocked.Increment(ref _rents);
+
+            if (waitTicks > 0)
+            {
+                Interlocked.Increment(ref _rentWaits);
+                Interlocked.Add(ref _rentWaitTicks, waitTicks);
+            }
+
+            FlushIfDue();
+        }
+
+        public static void Submit(long ticks)
+        {
+            Interlocked.Increment(ref _submits);
+            Interlocked.Add(ref _submitTicks, ticks);
+        }
+
+        public static void Observe(int inUse)
+        {
+            long current = Interlocked.Read(ref _maxInUse);
+
+            while (inUse > current)
+            {
+                long previous = Interlocked.CompareExchange(ref _maxInUse, inUse, current);
+
+                if (previous == current)
+                {
+                    break;
+                }
+
+                current = previous;
+            }
+        }
+
+        private static void FlushIfDue()
+        {
+            lock (_lock)
+            {
+                long now = _wall.ElapsedTicks;
+
+                if (now - _lastFlush < Stopwatch.Frequency)
+                {
+                    return;
+                }
+
+                long rents = Interlocked.Exchange(ref _rents, 0);
+                long rentWaitTicks = Interlocked.Exchange(ref _rentWaitTicks, 0);
+                long rentWaits = Interlocked.Exchange(ref _rentWaits, 0);
+                long submits = Interlocked.Exchange(ref _submits, 0);
+                long submitTicks = Interlocked.Exchange(ref _submitTicks, 0);
+                long maxInUse = Interlocked.Exchange(ref _maxInUse, 0);
+                long draws = DrawStats.Take();
+
+                long lastFlush = _lastFlush;
+                _lastFlush = now;
+                double ms = 1000.0 / Stopwatch.Frequency;
+
+                string line = string.Format(
+                    "{0:HH:mm:ss.fff} {1} wall={2:F0}ms rents={3} rentWait={4:F1}ms/{5} submits={6} submit={7:F1}ms maxInUse={8} draws={9}",
+                    DateTime.UtcNow, Marker, (now - lastFlush) * ms, rents,
+                    rentWaitTicks * ms, rentWaits, submits, submitTicks * ms, maxInUse, draws);
+
+                try
+                {
+                    if (_path == null)
+                    {
+                        string home = Environment.GetEnvironmentVariable("HOME");
+                        _path = string.IsNullOrEmpty(home)
+                            ? Path.Combine(Path.GetTempPath(), "pipetime.log")
+                            : Path.Combine(home, "Documents", "logs", "pipetime.log");
+                        string dir = Path.GetDirectoryName(_path);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            Directory.CreateDirectory(dir);
+                        }
+                    }
+                    File.AppendAllText(_path, line + "\n");
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+}
+'''
+
+DRAWSTATS_CS = r'''using System.Threading;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// MeloNX-custom: pipe-profiler draw counter.
+    /// </summary>
+    internal static class DrawStats
+    {
+        public static long TotalDraws;
+
+        public static void Increment()
+        {
+            Interlocked.Increment(ref TotalDraws);
+        }
+
+        public static long Take()
+        {
+            return Interlocked.Exchange(ref TotalDraws, 0);
+        }
+    }
+}
+'''
+
+
+def patch_pipeline_profiler(root):
+    """K（级别 8）：ProcessFrame / GPFIFO / 命令缓冲池 / draw 数量细分计时（测量版 v7）。"""
+    hle = os.path.join(root, "Ryujinx.HLE")
+    gpfifo = os.path.join(root, "Ryujinx.Graphics.Gpu", "Engine", "GPFifo", "GPFifoDevice.cs")
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+
+    if os.path.isdir(hle):
+        target = os.path.join(hle, "ProcProfiler.cs")
+        if "class ProcProfiler" not in (read(target) if os.path.isfile(target) else ""):
+            write(target, PROCPROFILER_CS)
+            print("[ok] 新增 Ryujinx.HLE/ProcProfiler.cs（ProcessFrame 分阶段计时）")
+        else:
+            print("[info] ProcProfiler.cs 已存在，跳过")
+    else:
+        print("[warn] 没找到 Ryujinx.HLE，跳过 proc-profiler")
+
+    if os.path.isdir(vk):
+        target = os.path.join(vk, "PipeProfiler.cs")
+        if "class PipeProfiler" not in (read(target) if os.path.isfile(target) else ""):
+            write(target, PIPEPROFILER_CS)
+            print("[ok] 新增 Ryujinx.Graphics.Vulkan/PipeProfiler.cs（命令池/提交/draw 计时）")
+        else:
+            print("[info] PipeProfiler.cs 已存在，跳过")
+
+        target = os.path.join(vk, "DrawStats.cs")
+        if "class DrawStats" not in (read(target) if os.path.isfile(target) else ""):
+            write(target, DRAWSTATS_CS)
+            print("[ok] 新增 Ryujinx.Graphics.Vulkan/DrawStats.cs（draw 计数）")
+        else:
+            print("[info] DrawStats.cs 已存在，跳过")
+
+    path = os.path.join(hle, "Switch.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 Switch.cs，跳过 ProcessFrame 插桩")
+    else:
+        text = read(path)
+        if "class Switch" not in text:
+            print("[warn] Switch.cs 内容不对（没有 class Switch），跳过 ProcessFrame 插桩")
+        elif "ProcProfiler.Sample" in text:
+            print("[info] Switch.ProcessFrame 已插桩，跳过")
+        else:
+            old = (
+                "        public void ProcessFrame()\n"
+                "        {\n"
+                "            MemoryPressureLevel pressure = MemoryPressureMonitor.ConsumePendingLevel();\n"
+                "\n"
+                "            if (pressure != MemoryPressureLevel.Normal)\n"
+                "            {\n"
+                "                Gpu.TrimCaches(pressure);\n"
+                "            }\n"
+                "\n"
+                "            Gpu.ProcessShaderCacheQueue();\n"
+                "            Gpu.Renderer.PreFrame();\n"
+                "            Gpu.GPFifo.DispatchCalls();\n"
+                "        }\n"
+            )
+            new = (
+                "        public void ProcessFrame()\n"
+                "        {\n"
+                f"            // {M2_PIPE_MARK}\n"
+                "            long __meloT0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            MemoryPressureLevel pressure = MemoryPressureMonitor.ConsumePendingLevel();\n"
+                "\n"
+                "            if (pressure != MemoryPressureLevel.Normal)\n"
+                "            {\n"
+                "                Gpu.TrimCaches(pressure);\n"
+                "            }\n"
+                "\n"
+                "            long __meloT1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            Gpu.ProcessShaderCacheQueue();\n"
+                "            long __meloT2 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            Gpu.Renderer.PreFrame();\n"
+                "            long __meloT3 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            Gpu.GPFifo.DispatchCalls();\n"
+                "            long __meloT4 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            ProcProfiler.Sample(\n"
+                "                __meloT1 - __meloT0, __meloT2 - __meloT1, __meloT3 - __meloT2, __meloT4 - __meloT3,\n"
+                "                Gpu.GPFifo.LastDispatchDeferredTicks, Gpu.GPFifo.LastDispatchFetchTicks,\n"
+                "                Gpu.GPFifo.LastDispatchProcessTicks, Gpu.GPFifo.LastDispatchBuffers,\n"
+                "                Gpu.GPFifo.LastDispatchWords);\n"
+                "        }\n"
+            )
+            if old in text:
+                write(path, text.replace(old, new, 1))
+                print("[ok] Switch.ProcessFrame: 分阶段计时（misc/shaderQ/pre/dispatch）")
+            else:
+                print("[warn] Switch.ProcessFrame 锚点没匹配上")
+
+    if not os.path.isfile(gpfifo):
+        print("[warn] 没找到 GPFifoDevice.cs，跳过 dispatch 插桩")
+    else:
+        text = read(gpfifo)
+        if "class GPFifoDevice" not in text:
+            print("[warn] GPFifoDevice.cs 内容不对（没有 class GPFifoDevice），跳过 dispatch 插桩")
+        elif "LastDispatchDeferredTicks" in text:
+            print("[info] GPFifoDevice 已插桩，跳过")
+        else:
+            prop_anchor = "        private bool _interrupt;\n        private int _flushSkips;\n"
+            props = (
+                "        private bool _interrupt;\n        private int _flushSkips;\n\n"
+                f"        // {M2_PIPE_MARK}\n"
+                "        public long LastDispatchDeferredTicks { get; private set; }\n"
+                "        public long LastDispatchFetchTicks { get; private set; }\n"
+                "        public long LastDispatchProcessTicks { get; private set; }\n"
+                "        public long LastDispatchBuffers { get; private set; }\n"
+                "        public long LastDispatchWords { get; private set; }\n"
+            )
+            if prop_anchor in text:
+                text = text.replace(prop_anchor, props, 1)
+            else:
+                print("[warn] GPFifoDevice 属性锚点没匹配上")
+            old = (
+                "        public void DispatchCalls()\n"
+                "        {\n"
+                "            // Use this opportunity to also dispose any pending channels that were closed.\n"
+                "            _context.RunDeferredActions();\n"
+                "\n"
+                "            // Process command buffers.\n"
+                "            while (_ibEnable && !_interrupt && _commandBufferQueue.TryDequeue(out CommandBuffer entry))\n"
+                "            {\n"
+                "                bool flushCommandBuffer = true;\n"
+                "\n"
+                "                if (_flushSkips != 0)\n"
+                "                {\n"
+                "                    _flushSkips--;\n"
+                "                    flushCommandBuffer = false;\n"
+                "                }\n"
+                "\n"
+                "                ReadOnlySpan<int> words = entry.Fetch(entry.Processor.MemoryManager, flushCommandBuffer);\n"
+                "\n"
+                "                // If we are changing the current channel,\n"
+                "                // we need to force all the host state to be updated.\n"
+                "                if (_prevChannelProcessor != entry.Processor)\n"
+                "                {\n"
+                "                    _prevChannelProcessor = entry.Processor;\n"
+                "                    entry.Processor.ForceAllDirty();\n"
+                "                }\n"
+                "\n"
+                "                entry.Processor.Process(entry.EntryAddress, words);\n"
+                "            }\n"
+                "\n"
+                "            _interrupt = false;\n"
+                "        }\n"
+            )
+            new = (
+                "        public void DispatchCalls()\n"
+                "        {\n"
+                f"            // {M2_PIPE_MARK}\n"
+                "            long __meloD0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            // Use this opportunity to also dispose any pending channels that were closed.\n"
+                "            _context.RunDeferredActions();\n"
+                "            long __meloD1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "\n"
+                "            long __meloFetch = 0, __meloProcess = 0, __meloWords = 0, __meloBuffers = 0;\n"
+                "\n"
+                "            // Process command buffers.\n"
+                "            while (_ibEnable && !_interrupt && _commandBufferQueue.TryDequeue(out CommandBuffer entry))\n"
+                "            {\n"
+                "                bool flushCommandBuffer = true;\n"
+                "\n"
+                "                if (_flushSkips != 0)\n"
+                "                {\n"
+                "                    _flushSkips--;\n"
+                "                    flushCommandBuffer = false;\n"
+                "                }\n"
+                "\n"
+                "                long __meloF0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                ReadOnlySpan<int> words = entry.Fetch(entry.Processor.MemoryManager, flushCommandBuffer);\n"
+                "                long __meloF1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "\n"
+                "                // If we are changing the current channel,\n"
+                "                // we need to force all the host state to be updated.\n"
+                "                if (_prevChannelProcessor != entry.Processor)\n"
+                "                {\n"
+                "                    _prevChannelProcessor = entry.Processor;\n"
+                "                    entry.Processor.ForceAllDirty();\n"
+                "                }\n"
+                "\n"
+                "                entry.Processor.Process(entry.EntryAddress, words);\n"
+                "                long __meloF2 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "\n"
+                "                __meloFetch += __meloF1 - __meloF0;\n"
+                "                __meloProcess += __meloF2 - __meloF1;\n"
+                "                __meloWords += words.Length;\n"
+                "                __meloBuffers++;\n"
+                "            }\n"
+                "\n"
+                "            _interrupt = false;\n"
+                "            LastDispatchDeferredTicks = __meloD1 - __meloD0;\n"
+                "            LastDispatchFetchTicks = __meloFetch;\n"
+                "            LastDispatchProcessTicks = __meloProcess;\n"
+                "            LastDispatchBuffers = __meloBuffers;\n"
+                "            LastDispatchWords = __meloWords;\n"
+                "        }\n"
+            )
+            if old in text:
+                write(gpfifo, text.replace(old, new, 1))
+                print("[ok] GPFifoDevice.DispatchCalls: deferred/fetch/process/buffers/words 计时")
+            else:
+                print("[warn] GPFifoDevice.DispatchCalls 锚点没匹配上")
+
+    path = os.path.join(vk, "CommandBufferPool.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 CommandBufferPool.cs，跳过命令池插桩")
+    else:
+        text = read(path)
+        if "PipeProfiler.Rent" in text:
+            print("[info] CommandBufferPool 已插桩，跳过")
+        else:
+            old = (
+                "        public CommandBufferScoped Rent()\n"
+                "        {\n"
+                "            lock (_commandBuffers)\n"
+                "            {\n"
+                "                int cursor = FreeConsumed(_inUseCount + _queuedCount == _totalCommandBuffers);\n"
+            )
+            new = (
+                "        public CommandBufferScoped Rent()\n"
+                "        {\n"
+                f"            // {M2_PIPE_MARK}\n"
+                "            long __meloR0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            lock (_commandBuffers)\n"
+                "            {\n"
+                "                int cursor = FreeConsumed(_inUseCount + _queuedCount == _totalCommandBuffers);\n"
+                "                long __meloR1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                PipeProfiler.Rent(__meloR1 - __meloR0);\n"
+                "                PipeProfiler.Observe(_inUseCount + _queuedCount);\n"
+            )
+            if old in text:
+                text = text.replace(old, new, 1)
+            else:
+                print("[warn] CommandBufferPool.Rent 锚点没匹配上")
+            old2 = (
+                "                        lock (_queueLock)\n"
+                "                        {\n"
+                "                            _api.QueueSubmit(_queue, 1, in sInfo, entry.Fence.GetUnsafe()).ThrowOnError();\n"
+                "                        }\n"
+            )
+            new2 = (
+                "                        lock (_queueLock)\n"
+                "                        {\n"
+                "                            long __meloS0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                            _api.QueueSubmit(_queue, 1, in sInfo, entry.Fence.GetUnsafe()).ThrowOnError();\n"
+                "                            PipeProfiler.Submit(System.Diagnostics.Stopwatch.GetTimestamp() - __meloS0);\n"
+                "                        }\n"
+            )
+            if old2 in text:
+                text = text.replace(old2, new2, 1)
+            else:
+                print("[warn] CommandBufferPool.Return 提交锚点没匹配上")
+            write(path, text)
+            print("[ok] CommandBufferPool: rent 等待/提交计时")
+
+    path = os.path.join(vk, "PipelineBase.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 PipelineBase.cs，跳过 draw 计数")
+    else:
+        text = read(path)
+        if "DrawStats.Increment" in text:
+            print("[info] PipelineBase 已插桩，跳过")
+        else:
+            count = text.count("DrawCount++;")
+            text = text.replace("DrawCount++;", "DrawCount++; DrawStats.Increment();")
+            write(path, text)
+            print(f"[ok] PipelineBase: draw 计数（{count} 处）")
+
+
 def main():
     if len(sys.argv) < 2:
-        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7]")
+        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7|8]")
         return 2
     root = sys.argv[1]
     level = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -1610,6 +2116,8 @@ def main():
         patch_mvk_diag(root)               # I MVK 环境变量/最终配置落盘诊断
     if level >= 7:
         patch_frame_profiler(root)         # J 主循环/呈现分阶段计时（测量版 v6）
+    if level >= 8:
+        patch_pipeline_profiler(root)      # K 命令管线细分计时（测量版 v7）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
