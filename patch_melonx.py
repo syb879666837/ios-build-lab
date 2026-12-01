@@ -23,6 +23,12 @@ v3 级别 5“M2 硬改”（跳过死掉的 HV，补回性能）：
   G3 纹理缓存 768->1024 MiB（除数 8->7）；G4 buffer 缓存 768->896 MiB（除数 12->10）；
   G5 JIT 代码缓存 256->512 MiB；G6 MoltenVK 每队列 command buffer 32->64；
   G7 新装默认 0.5x + MetalFX + 关各向异性 + 跳过文件校验。
+
+v4 级别 6「测量版」：
+  H. Ryujinx.Common/ThreadCpuMonitor.cs：用 Mach task_threads/thread_info 每 2 秒采样
+     每线程 CPU 时间与 QoS，写 Documents/logs/threadmon.log；启动 20 秒后把
+     HLE.* / GPU.* / GUI.RenderLoop 提升到 USER_INTERACTIVE（pthread override）。
+     KernelContext 构造函数里启动。纯观测构建，便于决定下一步优化。
 """
 import os
 import re
@@ -534,9 +540,645 @@ def patch_m2_defaults(root):
         _replace_once(path, old, new, desc, f"{M2_MARK}-defaults")
 
 
+THREADMON_MARK = f"{MARK}: threadmon"
+
+THREADMON_CS = r'''using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace Ryujinx.Common
+{
+    /// <summary>
+    /// MeloNX-custom: threadmon.
+    /// Samples per-thread CPU time and QoS class with Mach APIs, writes a compact report to
+    /// Documents/logs/threadmon.log, and after a short baseline raises the QoS of the emulation
+    /// threads (guest CPU, GPU command, render submit) so the M2 scheduler keeps them hot.
+    /// </summary>
+    public static class ThreadCpuMonitor
+    {
+        private const string Marker = "MeloNX-custom: threadmon";
+        private const uint ThreadBasicInfo = 3;
+        private const uint ThreadBasicInfoCount = 10;
+        private const uint QosUserInteractive = 0x21;
+        private const double BoostAfterSeconds = 20.0;
+        private const int TopThreads = 18;
+
+        private static int _started;
+        private static string _logPath = "";
+        private static string _nativeError = "";
+        private static readonly object _logLock = new object();
+        private static readonly Stopwatch _clock = new Stopwatch();
+        private static readonly Dictionary<IntPtr, double> _lastCpu = new Dictionary<IntPtr, double>();
+        private static readonly Dictionary<IntPtr, IntPtr> _overrides = new Dictionary<IntPtr, IntPtr>();
+        private static double _lastSampleTime;
+        private static bool _boosted;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint TaskSelfTrapFn();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int TaskThreadsFn(uint task, out IntPtr list, out uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ThreadInfoFn(uint thread, uint flavor, IntPtr info, ref uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int MachPortDeallocateFn(uint task, uint name);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int VmDeallocateFn(uint task, IntPtr address, IntPtr size);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr PthreadFromMachFn(uint machThread);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PthreadGetNameFn(IntPtr thread, IntPtr name, IntPtr len);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PthreadGetQosFn(IntPtr thread, out uint qos, out int relative);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr PthreadOverrideQosFn(IntPtr thread, uint qos, int relative);
+
+        private static TaskSelfTrapFn _taskSelfTrap;
+        private static TaskThreadsFn _taskThreads;
+        private static ThreadInfoFn _threadInfo;
+        private static MachPortDeallocateFn _machPortDeallocate;
+        private static VmDeallocateFn _vmDeallocate;
+        private static PthreadFromMachFn _pthreadFromMach;
+        private static PthreadGetNameFn _pthreadGetName;
+        private static PthreadGetQosFn _pthreadGetQos;
+        private static PthreadOverrideQosFn _pthreadOverride;
+
+        public static void Start()
+        {
+            if (!OperatingSystem.IsIOS())
+            {
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _started, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _logPath = ResolveLogPath();
+                string dir = Path.GetDirectoryName(_logPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                _clock.Start();
+
+                Log("=== " + Marker + " start ===");
+                Log("pid=" + Environment.ProcessId + " cpus=" + Environment.ProcessorCount + " os=" + RuntimeInformation.OSDescription);
+                Log("log=" + _logPath + " boost_after=" + BoostAfterSeconds + "s top=" + TopThreads);
+
+                Thread worker = new Thread(Loop)
+                {
+                    IsBackground = true,
+                    Name = "MeloNX.ThreadMon",
+                };
+
+                try
+                {
+                    worker.Priority = ThreadPriority.Lowest;
+                }
+                catch
+                {
+                }
+
+                worker.Start();
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    Console.WriteLine(Marker + " start failed: " + e);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static string ResolveLogPath()
+        {
+            string home = Environment.GetEnvironmentVariable("HOME");
+            if (!string.IsNullOrEmpty(home))
+            {
+                return Path.Combine(home, "Documents", "logs", "threadmon.log");
+            }
+
+            return Path.Combine(Path.GetTempPath(), "threadmon.log");
+        }
+
+        private static void Loop()
+        {
+            try
+            {
+                Thread.Sleep(5000);
+
+                if (!InitNative())
+                {
+                    Log("FATAL native init: " + _nativeError);
+                    return;
+                }
+
+                Log("native OK; baseline samples start");
+                TakeSample(true, 0.0);
+
+                while (true)
+                {
+                    Thread.Sleep(2000);
+
+                    double now = _clock.Elapsed.TotalSeconds;
+                    double dt = now - _lastSampleTime;
+
+                    if (!_boosted && now >= BoostAfterSeconds)
+                    {
+                        _boosted = true;
+                        ApplyBoost();
+                    }
+
+                    TakeSample(false, dt);
+                }
+            }
+            catch (Exception e)
+            {
+                Log("FATAL loop: " + e);
+            }
+        }
+
+        private static bool InitNative()
+        {
+            string[] candidates = { "libSystem.dylib", "libSystem.B.dylib", "/usr/lib/libSystem.B.dylib" };
+            IntPtr lib = IntPtr.Zero;
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (NativeLibrary.TryLoad(candidates[i], out lib) && lib != IntPtr.Zero)
+                {
+                    break;
+                }
+
+                lib = IntPtr.Zero;
+            }
+
+            if (lib == IntPtr.Zero)
+            {
+                _nativeError = "could not load libSystem";
+                return false;
+            }
+
+            if (!TryExport(lib, "task_self_trap", out _taskSelfTrap)) return false;
+            if (!TryExport(lib, "task_threads", out _taskThreads)) return false;
+            if (!TryExport(lib, "thread_info", out _threadInfo)) return false;
+            if (!TryExport(lib, "mach_port_deallocate", out _machPortDeallocate)) return false;
+            if (!TryExport(lib, "vm_deallocate", out _vmDeallocate)) return false;
+            if (!TryExport(lib, "pthread_from_mach_thread_np", out _pthreadFromMach)) return false;
+            if (!TryExport(lib, "pthread_getname_np", out _pthreadGetName)) return false;
+            if (!TryExport(lib, "pthread_get_qos_class_np", out _pthreadGetQos)) return false;
+            if (!TryExport(lib, "pthread_override_qos_class_start_np", out _pthreadOverride)) return false;
+
+            return true;
+        }
+
+        private static bool TryExport<T>(IntPtr lib, string name, out T fn) where T : Delegate
+        {
+            fn = null;
+
+            IntPtr address;
+            if (!NativeLibrary.TryGetExport(lib, name, out address))
+            {
+                _nativeError = "missing export " + name;
+                return false;
+            }
+
+            fn = Marshal.GetDelegateForFunctionPointer<T>(address);
+            return true;
+        }
+
+        private struct ThreadEntry
+        {
+            public IntPtr Pthread;
+            public string Name;
+            public uint Qos;
+            public double Cpu;
+        }
+
+        private struct Row
+        {
+            public string Name;
+            public uint Qos;
+            public double Cores;
+            public double Total;
+            public bool IsNew;
+        }
+
+        private static List<ThreadEntry> Enumerate()
+        {
+            List<ThreadEntry> result = new List<ThreadEntry>(64);
+            uint task = _taskSelfTrap();
+
+            IntPtr ports;
+            uint count;
+            int kr = _taskThreads(task, out ports, out count);
+            if (kr != 0)
+            {
+                throw new InvalidOperationException("task_threads kr=" + kr);
+            }
+
+            IntPtr info = Marshal.AllocHGlobal(64);
+
+            try
+            {
+                for (uint i = 0; i < count; i++)
+                {
+                    uint port = (uint)Marshal.ReadInt32(ports, (int)(i * 4));
+                    uint infoCount = ThreadBasicInfoCount;
+                    int ir = _threadInfo(port, ThreadBasicInfo, info, ref infoCount);
+
+                    if (ir == 0)
+                    {
+                        IntPtr pthread = _pthreadFromMach(port);
+                        string name = "";
+                        uint qos = 0;
+                        int relative = 0;
+
+                        if (pthread != IntPtr.Zero)
+                        {
+                            IntPtr buffer = Marshal.AllocHGlobal(128);
+                            try
+                            {
+                                if (_pthreadGetName(pthread, buffer, (IntPtr)128) == 0)
+                                {
+                                    name = Marshal.PtrToStringUTF8(buffer) ?? "";
+                                }
+                            }
+                            finally
+                            {
+                                Marshal.FreeHGlobal(buffer);
+                            }
+
+                            _pthreadGetQos(pthread, out qos, out relative);
+                        }
+
+                        double user = Marshal.ReadInt32(info, 0) + (Marshal.ReadInt32(info, 4) / 1000000.0);
+                        double system = Marshal.ReadInt32(info, 8) + (Marshal.ReadInt32(info, 12) / 1000000.0);
+
+                        ThreadEntry entry = new ThreadEntry();
+                        entry.Pthread = pthread;
+                        entry.Name = name;
+                        entry.Qos = qos;
+                        entry.Cpu = user + system;
+                        result.Add(entry);
+                    }
+
+                    _machPortDeallocate(task, port);
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(info);
+                _vmDeallocate(task, ports, (IntPtr)((long)count * 4));
+            }
+
+            return result;
+        }
+
+        private static void TakeSample(bool baseline, double dt)
+        {
+            double now = _clock.Elapsed.TotalSeconds;
+            _lastSampleTime = now;
+
+            List<ThreadEntry> threads;
+            try
+            {
+                threads = Enumerate();
+            }
+            catch (Exception e)
+            {
+                Log("sample failed: " + e.Message);
+                return;
+            }
+
+            List<Row> rows = new List<Row>(threads.Count);
+            HashSet<IntPtr> alive = new HashSet<IntPtr>();
+            double total = 0.0;
+
+            for (int i = 0; i < threads.Count; i++)
+            {
+                ThreadEntry t = threads[i];
+                IntPtr key = t.Pthread;
+
+                if (key == IntPtr.Zero)
+                {
+                    key = (IntPtr)(0x70000000L + i);
+                }
+
+                alive.Add(key);
+
+                Row row = new Row();
+                row.Name = t.Name;
+                row.Qos = t.Qos;
+                row.Total = t.Cpu;
+
+                double previous;
+                if (!baseline && _lastCpu.TryGetValue(key, out previous))
+                {
+                    double delta = t.Cpu - previous;
+                    if (delta < 0.0)
+                    {
+                        delta = 0.0;
+                    }
+
+                    row.Cores = dt > 0.001 ? delta / dt : 0.0;
+                    total += row.Cores;
+                }
+                else
+                {
+                    row.IsNew = !baseline;
+                }
+
+                rows.Add(row);
+                _lastCpu[key] = t.Cpu;
+            }
+
+            if (_lastCpu.Count > alive.Count)
+            {
+                List<IntPtr> dead = null;
+                foreach (IntPtr key in _lastCpu.Keys)
+                {
+                    if (!alive.Contains(key))
+                    {
+                        if (dead == null)
+                        {
+                            dead = new List<IntPtr>();
+                        }
+
+                        dead.Add(key);
+                    }
+                }
+
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                    {
+                        _lastCpu.Remove(dead[i]);
+                    }
+                }
+            }
+
+            if (_boosted)
+            {
+                EnsureBoost(threads, false);
+            }
+
+            rows.Sort(delegate (Row a, Row b)
+            {
+                if (baseline)
+                {
+                    return b.Total.CompareTo(a.Total);
+                }
+
+                return b.Cores.CompareTo(a.Cores);
+            });
+
+            StringBuilder sb = new StringBuilder(2048);
+            sb.Append('[').Append(DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)).Append("] ");
+
+            if (baseline)
+            {
+                sb.Append("BASELINE ");
+            }
+            else
+            {
+                sb.Append('t').Append(now.ToString("F0", CultureInfo.InvariantCulture)).Append("s ");
+            }
+
+            sb.Append("total=").Append(total.ToString("F2", CultureInfo.InvariantCulture)).Append(" cores");
+
+            if (_boosted)
+            {
+                sb.Append(" [boosted]");
+            }
+
+            sb.Append('\n');
+
+            int shown = 0;
+            for (int i = 0; i < rows.Count && shown < TopThreads; i++)
+            {
+                Row r = rows[i];
+
+                if (!baseline && !r.IsNew && r.Cores < 0.02 && shown > 0)
+                {
+                    continue;
+                }
+
+                sb.Append("  ")
+                  .Append(Pad(DisplayName(r.Name), 30))
+                  .Append(" qos=0x").Append(r.Qos.ToString("X2", CultureInfo.InvariantCulture))
+                  .Append(' ')
+                  .Append(r.IsNew ? "   new " : r.Cores.ToString("F2", CultureInfo.InvariantCulture).PadLeft(6))
+                  .Append(" cores total=").Append(r.Total.ToString("F1", CultureInfo.InvariantCulture)).Append("s\n");
+
+                shown++;
+            }
+
+            LogBlock(sb.ToString());
+        }
+
+        private static void ApplyBoost()
+        {
+            List<ThreadEntry> threads;
+            try
+            {
+                threads = Enumerate();
+            }
+            catch (Exception e)
+            {
+                Log("boost enumerate failed: " + e.Message);
+                return;
+            }
+
+            EnsureBoost(threads, true);
+        }
+
+        private static void EnsureBoost(List<ThreadEntry> threads, bool logEmpty)
+        {
+            HashSet<IntPtr> alive = new HashSet<IntPtr>();
+            StringBuilder sb = new StringBuilder();
+            int count = 0;
+
+            for (int i = 0; i < threads.Count; i++)
+            {
+                ThreadEntry t = threads[i];
+
+                if (t.Pthread == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                alive.Add(t.Pthread);
+
+                if (!IsEmulationThread(t.Name) || t.Qos >= QosUserInteractive || _overrides.ContainsKey(t.Pthread))
+                {
+                    continue;
+                }
+
+                IntPtr handle = _pthreadOverride(t.Pthread, QosUserInteractive, 0);
+                if (handle != IntPtr.Zero)
+                {
+                    _overrides[t.Pthread] = handle;
+                    count++;
+
+                    if (sb.Length < 800)
+                    {
+                        sb.Append(' ').Append(DisplayName(t.Name));
+                    }
+                }
+            }
+
+            if (_overrides.Count > alive.Count)
+            {
+                List<IntPtr> dead = null;
+                foreach (IntPtr key in _overrides.Keys)
+                {
+                    if (!alive.Contains(key))
+                    {
+                        if (dead == null)
+                        {
+                            dead = new List<IntPtr>();
+                        }
+
+                        dead.Add(key);
+                    }
+                }
+
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                    {
+                        _overrides.Remove(dead[i]);
+                    }
+                }
+            }
+
+            if (count > 0 || logEmpty)
+            {
+                LogBlock("[boost] qos->0x21 applied=" + count + ":" + sb.ToString() + "\n");
+            }
+        }
+
+        private static bool IsEmulationThread(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+
+            if (name.StartsWith("HLE.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (name.StartsWith("GPU.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return name == "GUI.RenderLoop";
+        }
+
+        private static string DisplayName(string name)
+        {
+            return string.IsNullOrEmpty(name) ? "(unnamed)" : name;
+        }
+
+        private static string Pad(string value, int width)
+        {
+            if (value.Length >= width)
+            {
+                return value.Substring(0, width);
+            }
+
+            return value.PadRight(width);
+        }
+
+        private static void Log(string line)
+        {
+            LogBlock(line + "\n");
+        }
+
+        private static void LogBlock(string text)
+        {
+            try
+            {
+                lock (_logLock)
+                {
+                    File.AppendAllText(_logPath, text);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+'''
+
+
+def patch_thread_monitor(root):
+    """H（级别 6）：Mach 线程 CPU/QoS 采样 + 发射线程 QoS 提升。"""
+    common = os.path.join(root, "Ryujinx.Common")
+    if not os.path.isdir(common):
+        print("[warn] 没找到 Ryujinx.Common，跳过 threadmon")
+        return
+
+    target = os.path.join(common, "ThreadCpuMonitor.cs")
+    current = read(target) if os.path.isfile(target) else ""
+    if THREADMON_CS.strip() not in current:
+        write(target, THREADMON_CS)
+        print("[ok] 新增 Ryujinx.Common/ThreadCpuMonitor.cs（每线程 CPU/QoS 采样）")
+    else:
+        print("[info] ThreadCpuMonitor.cs 已存在，跳过")
+
+    path = os.path.join(root, "Ryujinx.HLE", "HOS", "Kernel", "KernelContext.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 KernelContext.cs，跳过 threadmon 钩子")
+        return
+
+    text = read(path)
+    if f"{THREADMON_MARK}-hook" in text:
+        print("[info] KernelContext.cs 已挂 threadmon 钩子，跳过")
+        return
+
+    anchor = "            StartPreemptionThread();\n"
+    hook = (
+        anchor
+        + f"\n            // {THREADMON_MARK}-hook — sample per-thread CPU/QoS, then pin hot threads\n"
+        + "            Ryujinx.Common.ThreadCpuMonitor.Start();\n"
+    )
+
+    if anchor in text:
+        write(path, text.replace(anchor, hook, 1))
+        print("[ok] KernelContext.cs: 启动 ThreadCpuMonitor")
+    else:
+        print("[warn] KernelContext StartPreemptionThread 锚点没匹配上")
+
+
 def main():
     if len(sys.argv) < 2:
-        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5]")
+        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6]")
         return 2
     root = sys.argv[1]
     level = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -571,6 +1213,8 @@ def main():
         patch_jit_cache(root)              # G5 JIT 缓存 256->512 MiB
         patch_mvk_tuning(root)             # G6 每队列 command buffer 32->64
         patch_m2_defaults(root)            # G7 新装默认 0.5x/MetalFX/关各向异性
+    if level >= 6:
+        patch_thread_monitor(root)         # H 线程 CPU/QoS 采样 + 发射线程 QoS 提升
     print("\n=== 补丁脚本结束 ===")
     return 0
 
