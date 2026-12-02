@@ -1630,6 +1630,7 @@ namespace Ryujinx.HLE
             line += " thr=" + (System.Threading.Thread.CurrentThread.Name ?? System.Threading.Thread.CurrentThread.ManagedThreadId.ToString());
             line += " " + Ryujinx.Graphics.Gpu.GpuMethodProbe.Take();
             line += " " + Ryujinx.Graphics.Gpu.GpuSyncProbe.Take();
+            line += " " + Ryujinx.Graphics.Gpu.GpuDispatchProbe.Take();
 
             _lastFlush = now;
             _frames = 0;
@@ -1847,6 +1848,7 @@ namespace Ryujinx.Graphics.Vulkan
 
 
 GPU_PROBE_CS = r'''using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
 
@@ -1972,6 +1974,59 @@ namespace Ryujinx.Graphics.Gpu
             _createTicks = 0;
             _creates = 0;
             return result;
+        }
+    }
+
+    /// <summary>
+    /// MeloNX-custom: v14 probe. Breaks ComputeClass.SendSignalingPcasB into
+    /// prep/qmd/cbuf/shader/tex/sb/align/bind/commit/vk/force stages, counts
+    /// unique shader VAs and storage buffers per second. Values are total/max ms.
+    /// </summary>
+    public static class GpuDispatchProbe
+    {
+        private const int StageCount = 11;
+
+        private static readonly long[] Ticks = new long[StageCount];
+        private static readonly long[] MaxTicks = new long[StageCount];
+        private static readonly HashSet<ulong> ShaderVas = new HashSet<ulong>();
+        private static long _calls;
+        private static long _sbTotal;
+
+        public static void Mark(int stage, ref long last)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long delta = now - last;
+            last = now;
+            Ticks[stage] += delta;
+            if (delta > MaxTicks[stage]) MaxTicks[stage] = delta;
+        }
+
+        public static void Done(ulong shaderVa, int sbCount)
+        {
+            _calls++;
+            _sbTotal += sbCount;
+            ShaderVas.Add(shaderVa);
+        }
+
+        public static string Take()
+        {
+            double ms = 1000.0 / Stopwatch.Frequency;
+            StringBuilder sb = new StringBuilder();
+            long total = 0;
+            for (int i = 0; i < StageCount; i++) total += Ticks[i];
+            sb.Append(string.Format("disp={0:F1}ms/{1} sva={2}/{1} sbn={3:F1}",
+                total * ms, _calls, ShaderVas.Count, _calls == 0 ? 0.0 : (double)_sbTotal / _calls));
+            string[] names = { "prep", "qmd", "cbuf", "shader", "tex", "sb", "align", "bind", "commit", "vk", "force" };
+            for (int i = 0; i < StageCount; i++)
+            {
+                sb.Append(string.Format(" {0}={1:F1}/{2:F1}", names[i], Ticks[i] * ms, MaxTicks[i] * ms));
+            }
+            Array.Clear(Ticks, 0, Ticks.Length);
+            Array.Clear(MaxTicks, 0, MaxTicks.Length);
+            ShaderVas.Clear();
+            _calls = 0;
+            _sbTotal = 0;
+            return sb.ToString();
         }
     }
 }
@@ -3129,6 +3184,118 @@ def patch_probe_v13(root):
                 print("[warn] v13 FlushAllCommands 锚点没匹配上")
 
 
+def patch_compute_probe(root):
+    """R（级别 14）：v13 派发探针——拆 SendSignalingPcasB 11 段耗时/唯一 shader/存储缓冲数。"""
+    path = os.path.join(root, "Ryujinx.Graphics.Gpu", "Engine", "Compute", "ComputeClass.cs")
+
+    if not os.path.isfile(path):
+        print("[warn] 没找到 ComputeClass.cs，跳过派发探针")
+        return
+
+    text = read(path)
+    if "GpuDispatchProbe" in text:
+        print("[info] ComputeClass 已有派发探针，跳过")
+        return
+
+    ok = 0
+    replacements = [
+        (
+            "        private void SendSignalingPcasB(int argument)\n"
+            "        {\n"
+            "            MemoryManager memoryManager = _channel.MemoryManager;\n",
+            "        private void SendSignalingPcasB(int argument)\n"
+            "        {\n"
+            "            MemoryManager memoryManager = _channel.MemoryManager;\n"
+            "            long __meloDT = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+            "            int __meloSbN = 0;\n",
+        ),
+        (
+            "            _3dEngine.FlushUboDirty();\n",
+            "            _3dEngine.FlushUboDirty();\n"
+            "            GpuDispatchProbe.Mark(0, ref __meloDT);\n",
+        ),
+        (
+            "            int sharedMemorySize = Math.Min(qmd.SharedMemorySize, _context.Capabilities.MaximumComputeSharedMemorySize);\n",
+            "            int sharedMemorySize = Math.Min(qmd.SharedMemorySize, _context.Capabilities.MaximumComputeSharedMemorySize);\n"
+            "            GpuDispatchProbe.Mark(1, ref __meloDT);\n",
+        ),
+        (
+            "            }\n"
+            "\n"
+            "            ulong samplerPoolGpuVa = ((ulong)_state.State.SetTexSamplerPoolAOffsetUpper << 32) | _state.State.SetTexSamplerPoolB;\n",
+            "            }\n"
+            "\n"
+            "            GpuDispatchProbe.Mark(2, ref __meloDT);\n"
+            "\n"
+            "            ulong samplerPoolGpuVa = ((ulong)_state.State.SetTexSamplerPoolAOffsetUpper << 32) | _state.State.SetTexSamplerPoolB;\n",
+        ),
+        (
+            "            _context.Renderer.Pipeline.SetProgram(cs.HostProgram);\n"
+            "\n"
+            "            _channel.TextureManager.SetComputeSamplerPool(samplerPoolGpuVa, _state.State.SetTexSamplerPoolCMaximumIndex, qmd.SamplerIndex);\n",
+            "            _context.Renderer.Pipeline.SetProgram(cs.HostProgram);\n"
+            "            GpuDispatchProbe.Mark(3, ref __meloDT);\n"
+            "\n"
+            "            _channel.TextureManager.SetComputeSamplerPool(samplerPoolGpuVa, _state.State.SetTexSamplerPoolCMaximumIndex, qmd.SamplerIndex);\n",
+        ),
+        (
+            "            _channel.TextureManager.SetComputeTextureBufferIndex(_state.State.SetBindlessTextureConstantBufferSlotSelect);\n",
+            "            _channel.TextureManager.SetComputeTextureBufferIndex(_state.State.SetBindlessTextureConstantBufferSlotSelect);\n"
+            "            GpuDispatchProbe.Mark(4, ref __meloDT);\n",
+        ),
+        (
+            "                BufferDescriptor sb = info.SBuffers[index];\n",
+            "                BufferDescriptor sb = info.SBuffers[index];\n"
+            "                __meloSbN++;\n",
+        ),
+        (
+            "            }\n"
+            "\n"
+            "            if (_channel.BufferManager.HasUnalignedStorageBuffers != computeState.HasUnalignedStorageBuffer)\n",
+            "            }\n"
+            "\n"
+            "            GpuDispatchProbe.Mark(5, ref __meloDT);\n"
+            "\n"
+            "            if (_channel.BufferManager.HasUnalignedStorageBuffers != computeState.HasUnalignedStorageBuffer)\n",
+        ),
+        (
+            "            _channel.BufferManager.SetComputeBufferBindings(cs.Bindings);\n",
+            "            GpuDispatchProbe.Mark(6, ref __meloDT);\n"
+            "            _channel.BufferManager.SetComputeBufferBindings(cs.Bindings);\n",
+        ),
+        (
+            "            _channel.TextureManager.SetComputeBindings(cs.Bindings);\n",
+            "            _channel.TextureManager.SetComputeBindings(cs.Bindings);\n"
+            "            GpuDispatchProbe.Mark(7, ref __meloDT);\n",
+        ),
+        (
+            "            _channel.BufferManager.CommitComputeBindings();\n",
+            "            _channel.BufferManager.CommitComputeBindings();\n"
+            "            GpuDispatchProbe.Mark(8, ref __meloDT);\n",
+        ),
+        (
+            "            _context.Renderer.Pipeline.DispatchCompute(qmd.CtaRasterWidth, qmd.CtaRasterHeight, qmd.CtaRasterDepth);\n",
+            "            _context.Renderer.Pipeline.DispatchCompute(qmd.CtaRasterWidth, qmd.CtaRasterHeight, qmd.CtaRasterDepth);\n"
+            "            GpuDispatchProbe.Mark(9, ref __meloDT);\n",
+        ),
+        (
+            "            _3dEngine.ForceShaderUpdate();\n",
+            "            _3dEngine.ForceShaderUpdate();\n"
+            "            GpuDispatchProbe.Mark(10, ref __meloDT);\n"
+            "            GpuDispatchProbe.Done(shaderGpuVa, __meloSbN);\n",
+        ),
+    ]
+
+    for old, new in replacements:
+        if old in text:
+            text = text.replace(old, new, 1)
+            ok += 1
+        else:
+            print(f"[warn] v14 派发探针锚点没匹配上: {old.splitlines()[0].strip()[:60]}")
+    write(path, text)
+    print(f"[ok] ComputeClass: v14 派发分段计时 {ok}/{len(replacements)} 处")
+
+
 def main():
     if len(sys.argv) < 2:
         print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7|8|9]")
@@ -3184,6 +3351,8 @@ def main():
         patch_flush_parts(root)             # P flush 分段计时（v11）
     if level >= 13:
         patch_probe_v13(root)               # Q v12 探针（分方法/同步等待/fence/成因）
+    if level >= 14:
+        patch_compute_probe(root)           # R v13 派发分段探针（SendSignalingPcasB 11 段）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
