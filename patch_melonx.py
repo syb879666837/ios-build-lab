@@ -1915,6 +1915,93 @@ namespace Ryujinx.Graphics.Vulkan
 }
 """
 
+FLUSHPARTS_CS = r"""using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// MeloNX-custom: flush-parts (v11).
+    /// Breaks FlushCommandsImpl cost into endpass / submit / tail / other,
+    /// one line per wall second to Documents/logs/flushparts.log.
+    /// </summary>
+    internal static class FlushPartsProfiler
+    {
+        private const string Marker = "MeloNX-custom: flush-parts";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _count;
+        private static long _totalTicks;
+        private static long _endPassTicks;
+        private static long _submitTicks;
+        private static long _tailTicks;
+
+        public static void Record(long total, long endPass, long submit, long tail)
+        {
+            Interlocked.Increment(ref _count);
+            Interlocked.Add(ref _totalTicks, total);
+            Interlocked.Add(ref _endPassTicks, endPass);
+            Interlocked.Add(ref _submitTicks, submit);
+            Interlocked.Add(ref _tailTicks, tail);
+            FlushIfDue();
+        }
+
+        private static void FlushIfDue()
+        {
+            lock (_lock)
+            {
+                long now = _wall.ElapsedTicks;
+
+                if (now - _lastFlush < Stopwatch.Frequency)
+                {
+                    return;
+                }
+
+                long count = Interlocked.Exchange(ref _count, 0);
+                long total = Interlocked.Exchange(ref _totalTicks, 0);
+                long endPass = Interlocked.Exchange(ref _endPassTicks, 0);
+                long submit = Interlocked.Exchange(ref _submitTicks, 0);
+                long tail = Interlocked.Exchange(ref _tailTicks, 0);
+
+                long lastFlush = _lastFlush;
+                _lastFlush = now;
+                double ms = 1000.0 / Stopwatch.Frequency;
+                long other = total - endPass - submit - tail;
+
+                string line = string.Format(
+                    "{0:HH:mm:ss.fff} {1} wall={2:F0}ms flushes={3} total={4:F0}ms endpass={5:F0}ms submit={6:F0}ms tail={7:F0}ms other={8:F0}ms",
+                    DateTime.UtcNow, Marker, (now - lastFlush) * ms, count,
+                    total * ms, endPass * ms, submit * ms, tail * ms, other * ms);
+
+                try
+                {
+                    if (_path == null)
+                    {
+                        string home = Environment.GetEnvironmentVariable("HOME");
+                        _path = string.IsNullOrEmpty(home)
+                            ? Path.Combine(Path.GetTempPath(), "flushparts.log")
+                            : Path.Combine(home, "Documents", "logs", "flushparts.log");
+                        string dir = Path.GetDirectoryName(_path);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            Directory.CreateDirectory(dir);
+                        }
+                    }
+                    File.AppendAllText(_path, line + "\n");
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+}
+"""
+
 def patch_pipeline_profiler(root):
     """K（级别 8）：ProcessFrame / GPFIFO / 命令缓冲池 / draw 数量细分计时（测量版 v7）。"""
     hle = os.path.join(root, "Ryujinx.HLE")
@@ -2389,6 +2476,128 @@ def patch_autoflush_tuning(root):
     print(f"[ok] AutoFlushCounter: {ok}/3 阈值放大（draw 1.5->6ms, fb 1->4ms, minDraw 10->40）")
 
 
+def patch_autoflush_tuning_v11(root):
+    """O（级别 12）：AutoFlush 阈值再放大到 50ms/30ms/400（v11）——flush 415/s -> ~50/s。"""
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    path = os.path.join(vk, "AutoFlushCounter.cs")
+
+    if not os.path.isfile(path):
+        print("[warn] 没找到 AutoFlushCounter.cs，跳过 v11 autoflush 调参")
+        return
+
+    text = read(path)
+    if "MeloNX-custom: autoflush-v11" in text:
+        print("[info] AutoFlushCounter 已是 v11 阈值，跳过")
+        return
+
+    ok = 0
+    subs = [
+        ("        private readonly static long _drawFlushTimer = Stopwatch.Frequency / 166; // (6ms)\n",
+         "        // MeloNX-custom: autoflush-v11\n        private readonly static long _drawFlushTimer = Stopwatch.Frequency / 20; // (50ms)\n"),
+        ("        private readonly static long _framebufferFlushTimer = Stopwatch.Frequency / 250; // (4ms)\n",
+         "        // MeloNX-custom: autoflush-v11\n        private readonly static long _framebufferFlushTimer = Stopwatch.Frequency / 33; // (30ms)\n"),
+        ("        private const int MinDrawCountForFlush = 40;\n",
+         "        // MeloNX-custom: autoflush-v11\n        private const int MinDrawCountForFlush = 400;\n"),
+    ]
+    for old, new in subs:
+        if old in text:
+            text = text.replace(old, new, 1)
+            ok += 1
+        else:
+            print(f"[warn] v11 autoflush 锚点没匹配上: {old.strip()[:60]}")
+
+    write(path, text)
+    print(f"[ok] AutoFlushCounter v11: {ok}/3 阈值（draw 6->50ms, fb 4->30ms, minDraw 40->400）")
+
+
+def patch_flush_parts(root):
+    """P（级别 12）：FlushCommandsImpl 分段计时（v11）——endpass/submit/tail/other 每秒总账。"""
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+
+    if not os.path.isdir(vk):
+        print("[warn] 没找到 Ryujinx.Graphics.Vulkan，跳过 flush-parts")
+        return
+
+    target = os.path.join(vk, "FlushPartsProfiler.cs")
+    if "class FlushPartsProfiler" not in (read(target) if os.path.isfile(target) else ""):
+        write(target, FLUSHPARTS_CS)
+        print("[ok] 新增 Ryujinx.Graphics.Vulkan/FlushPartsProfiler.cs（flush 分段计时）")
+    else:
+        print("[info] FlushPartsProfiler.cs 已存在，跳过")
+
+    path = os.path.join(vk, "PipelineFull.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 PipelineFull.cs，跳过 flush 分段插桩")
+        return
+
+    text = read(path)
+    if "MeloNX-custom: flush-parts" in text:
+        print("[info] FlushCommandsImpl 已分段插桩，跳过")
+        return
+
+    if "DrawProfiler.RecordFlush" not in text:
+        print("[warn] PipelineFull 还没有 draw-profiler 插桩，flush 分段插桩跳过（级别 12 应先跑级别 10）")
+        return
+
+    ok = 0
+
+    old1 = (
+        "            AutoFlush.RegisterFlush(DrawCount);\n"
+        "            EndRenderPass();\n"
+    )
+    new1 = (
+        "            // MeloNX-custom: flush-parts\n"
+        "            AutoFlush.RegisterFlush(DrawCount);\n"
+        "            EndRenderPass();\n"
+        "            long __melFP1 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n"
+    )
+    if old1 in text:
+        text = text.replace(old1, new1, 1)
+        ok += 1
+    else:
+        print("[warn] flush-parts 锚点1（EndRenderPass）没匹配上")
+
+    old2 = (
+        "            Gd.Barriers.Flush(Cbs, false, null, null);\n"
+        "            CommandBuffer = (Cbs = Gd.CommandBufferPool.ReturnAndRent(Cbs)).CommandBuffer;\n"
+        "            Gd.RegisterFlush();\n"
+    )
+    new2 = (
+        "            Gd.Barriers.Flush(Cbs, false, null, null);\n"
+        "            long __melFP2 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n"
+        "            CommandBuffer = (Cbs = Gd.CommandBufferPool.ReturnAndRent(Cbs)).CommandBuffer;\n"
+        "            long __melFP3 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n"
+        "            Gd.RegisterFlush();\n"
+    )
+    if old2 in text:
+        text = text.replace(old2, new2, 1)
+        ok += 1
+    else:
+        print("[warn] flush-parts 锚点2（Barriers/ReturnAndRent）没匹配上")
+
+    old3 = (
+        "            Restore();\n"
+        "            }\n"
+        "            finally\n"
+    )
+    new3 = (
+        "            Restore();\n"
+        "            long __melFP4 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n"
+        "            FlushPartsProfiler.Record(\n"
+        "                __melFP4 - __melFL0, __melFP1 - __melFL0, __melFP3 - __melFP2, __melFP4 - __melFP3);\n"
+        "            }\n"
+        "            finally\n"
+    )
+    if old3 in text:
+        text = text.replace(old3, new3, 1)
+        ok += 1
+    else:
+        print("[warn] flush-parts 锚点3（Restore/finally）没匹配上")
+
+    write(path, text)
+    print(f"[ok] PipelineFull.FlushCommandsImpl: {ok}/3 段计时（endpass/submit/tail）")
+
+
 def patch_command_pool_depth(root):
     """L（级别 9）：CommandBufferPool 16 -> 64，验证 rentWait 是 GPU 背压还是 fence 延迟。"""
     vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
@@ -2465,6 +2674,9 @@ def main():
         patch_draw_profiler(root)          # M draw 内部细分计时（v9）
     if level >= 11:
         patch_autoflush_tuning(root)        # N AutoFlush 阈值 4 倍（v10）
+    if level >= 12:
+        patch_autoflush_tuning_v11(root)    # O AutoFlush 阈值再放大（v11，flush ~50/s）
+        patch_flush_parts(root)             # P flush 分段计时（v11）
     print("\n=== 补丁脚本结束 ===")
     return 0
 

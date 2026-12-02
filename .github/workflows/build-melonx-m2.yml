@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       patch_level:
-        description: "补丁级别：1=只降部署目标；2=+性能默认值；3=+QoS/ILC；4=+HV解锁+ClipDistance；5=+M2硬改；6=+线程CPU/QoS测量；7=+帧时间测量；8=+命令管线细分测量；9=+命令池16→64(默认)"
+        description: "补丁级别：1=只降部署目标；2=+性能默认值；3=+QoS/ILC；4=+HV解锁+ClipDistance；5=+M2硬改；6=+线程CPU/QoS测量；7=+帧时间测量；8=+命令管线细分测量；9=+命令池16→64；10=+draw细分；11=+AutoFlush 4x；12=+AutoFlush 8x+flush分段(默认)"
         required: false
-        default: "9"
+        default: "12"
 
 concurrency:
   group: melonx-${{ github.ref }}
@@ -27,7 +27,7 @@ env:
   DOTNET_NOLOGO: "1"
   XCODE_PROJECT: src/MeloNX/MeloNX.xcodeproj
   XCODE_SCHEME: MeloNX
-  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '11' }}
+  PATCH_LEVEL: ${{ github.event.inputs.patch_level || '12' }}
   # 上游 flyingsquirrel0419/MeloNX-iOS（MeloNX 2.7 官方源 + 多点触控修复）
   SRC_REPO: https://github.com/flyingsquirrel0419/MeloNX-iOS.git
   SRC_REF: main
