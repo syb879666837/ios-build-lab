@@ -2355,6 +2355,40 @@ def patch_draw_profiler(root):
     # words 数量已有 proctime.log 的 kwords 覆盖，避免跨层依赖。
 
 
+def patch_autoflush_tuning(root):
+    """N（级别 11）：AutoFlushCounter 阈值放大 4 倍（v10）——TBDR 上减少 render pass 边界。"""
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    path = os.path.join(vk, "AutoFlushCounter.cs")
+
+    if not os.path.isfile(path):
+        print("[warn] 没找到 AutoFlushCounter.cs，跳过 autoflush 调参")
+        return
+
+    text = read(path)
+    if "MeloNX-custom: autoflush-tuning" in text:
+        print("[info] AutoFlushCounter 已调参，跳过")
+        return
+
+    ok = 0
+    subs = [
+        ("        private readonly static long _drawFlushTimer = Stopwatch.Frequency / 666; // (1.5ms)\n",
+         "        // MeloNX-custom: autoflush-tuning\n        private readonly static long _drawFlushTimer = Stopwatch.Frequency / 166; // (6ms)\n"),
+        ("        private readonly static long _framebufferFlushTimer = Stopwatch.Frequency / 1000; // (1ms)\n",
+         "        // MeloNX-custom: autoflush-tuning\n        private readonly static long _framebufferFlushTimer = Stopwatch.Frequency / 250; // (4ms)\n"),
+        ("        private const int MinDrawCountForFlush = 10;\n",
+         "        // MeloNX-custom: autoflush-tuning\n        private const int MinDrawCountForFlush = 40;\n"),
+    ]
+    for old, new in subs:
+        if old in text:
+            text = text.replace(old, new, 1)
+            ok += 1
+        else:
+            print(f"[warn] autoflush 锚点没匹配上: {old.strip()[:60]}")
+
+    write(path, text)
+    print(f"[ok] AutoFlushCounter: {ok}/3 阈值放大（draw 1.5->6ms, fb 1->4ms, minDraw 10->40）")
+
+
 def patch_command_pool_depth(root):
     """L（级别 9）：CommandBufferPool 16 -> 64，验证 rentWait 是 GPU 背压还是 fence 延迟。"""
     vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
@@ -2429,6 +2463,8 @@ def main():
         patch_command_pool_depth(root)     # L 命令池 16->64（v8 对照实验）
     if level >= 10:
         patch_draw_profiler(root)          # M draw 内部细分计时（v9）
+    if level >= 11:
+        patch_autoflush_tuning(root)        # N AutoFlush 阈值 4 倍（v10）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
