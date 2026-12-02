@@ -1627,6 +1627,10 @@ namespace Ryujinx.HLE
                 _misc * ms, _shader * ms, _pre * ms, _dispatch * ms,
                 _deferred * ms, _fetch * ms, _process * ms, _buffers, _words / 1000.0);
 
+            line += " thr=" + (System.Threading.Thread.CurrentThread.Name ?? System.Threading.Thread.CurrentThread.ManagedThreadId.ToString());
+            line += " " + Ryujinx.Graphics.Gpu.GpuMethodProbe.Take();
+            line += " " + Ryujinx.Graphics.Gpu.GpuSyncProbe.Take();
+
             _lastFlush = now;
             _frames = 0;
             _misc = 0;
@@ -1694,6 +1698,10 @@ namespace Ryujinx.Graphics.Vulkan
         private static long _begins;
         private static long _beginWaitTicks;
         private static long _maxInUse;
+        private static long _endCmds;
+        private static long _endCmdTicks;
+        private static long _fenceWaits;
+        private static long _fenceWaitTicks;
 
         public static void Rent(long waitTicks)
         {
@@ -1718,6 +1726,18 @@ namespace Ryujinx.Graphics.Vulkan
         {
             Interlocked.Increment(ref _submits);
             Interlocked.Add(ref _submitTicks, ticks);
+        }
+
+        public static void EndCmd(long ticks)
+        {
+            Interlocked.Increment(ref _endCmds);
+            Interlocked.Add(ref _endCmdTicks, ticks);
+        }
+
+        public static void FenceWait(long ticks)
+        {
+            Interlocked.Increment(ref _fenceWaits);
+            Interlocked.Add(ref _fenceWaitTicks, ticks);
         }
 
         public static void Observe(int inUse)
@@ -1756,6 +1776,10 @@ namespace Ryujinx.Graphics.Vulkan
                 long begins = Interlocked.Exchange(ref _begins, 0);
                 long beginWaitTicks = Interlocked.Exchange(ref _beginWaitTicks, 0);
                 long maxInUse = Interlocked.Exchange(ref _maxInUse, 0);
+                long endCmds = Interlocked.Exchange(ref _endCmds, 0);
+                long endCmdTicks = Interlocked.Exchange(ref _endCmdTicks, 0);
+                long fenceWaits = Interlocked.Exchange(ref _fenceWaits, 0);
+                long fenceWaitTicks = Interlocked.Exchange(ref _fenceWaitTicks, 0);
                 long draws = DrawStats.Take();
 
                 long lastFlush = _lastFlush;
@@ -1767,6 +1791,10 @@ namespace Ryujinx.Graphics.Vulkan
                     DateTime.UtcNow, Marker, (now - lastFlush) * ms, rents,
                     rentWaitTicks * ms, rentWaits, submits, submitTicks * ms,
                     begins, beginWaitTicks * ms, maxInUse, draws);
+
+                line += string.Format(" endcb={0:F1}ms/{1} fencewait={2:F1}ms/{3} thr={4}",
+                    endCmdTicks * ms, endCmds, fenceWaitTicks * ms, fenceWaits,
+                    System.Threading.Thread.CurrentThread.Name ?? System.Threading.Thread.CurrentThread.ManagedThreadId.ToString());
 
                 try
                 {
@@ -1817,6 +1845,137 @@ namespace Ryujinx.Graphics.Vulkan
 }
 '''
 
+
+GPU_PROBE_CS = r'''using System;
+using System.Diagnostics;
+using System.Text;
+
+namespace Ryujinx.Graphics.Gpu
+{
+    /// <summary>
+    /// MeloNX-custom: v13 probe. Per-method wall time on the GPFIFO processing thread
+    /// (top offenders), plus fast uniform/inline-data copy cost.
+    /// </summary>
+    public static class GpuMethodProbe
+    {
+        private const int SlotCount = 0x4000;
+        private const int EngineCount = 5;
+        private const int TopCount = 8;
+
+        private static readonly long[] Ticks = new long[EngineCount * SlotCount];
+        private static readonly int[] Counts = new int[EngineCount * SlotCount];
+        private static long _sendTicks;
+        private static long _sendCalls;
+        private static long _uboAttempts;
+        private static long _uboTicks;
+        private static long _uboSuccess;
+        private static long _i2mAttempts;
+        private static long _i2mTicks;
+        private static long _i2mSuccess;
+
+        public static void Add(int engine, int offset, long ticks)
+        {
+            int slot = (engine * SlotCount) + (offset & (SlotCount - 1));
+            Ticks[slot] += ticks;
+            Counts[slot]++;
+            _sendTicks += ticks;
+            _sendCalls++;
+        }
+
+        public static void FastUbo(long ticks, bool success)
+        {
+            _uboAttempts++;
+            _uboTicks += ticks;
+            if (success) _uboSuccess++;
+        }
+
+        public static void FastI2m(long ticks, bool success)
+        {
+            _i2mAttempts++;
+            _i2mTicks += ticks;
+            if (success) _i2mSuccess++;
+        }
+
+        public static string Take()
+        {
+            double ms = 1000.0 / Stopwatch.Frequency;
+            StringBuilder sb = new StringBuilder();
+            sb.Append(string.Format("send={0:F0}ms/{1} fastubo={2:F0}ms/{3}ok/{4}try fasti2m={5:F0}ms/{6}ok/{7}try",
+                _sendTicks * ms, _sendCalls,
+                _uboTicks * ms, _uboSuccess, _uboAttempts,
+                _i2mTicks * ms, _i2mSuccess, _i2mAttempts));
+            for (int n = 0; n < TopCount; n++)
+            {
+                long best = 0;
+                int bestIndex = -1;
+                for (int i = 0; i < Ticks.Length; i++)
+                {
+                    if (Ticks[i] > best)
+                    {
+                        best = Ticks[i];
+                        bestIndex = i;
+                    }
+                }
+                if (bestIndex < 0) break;
+                int engine = bestIndex / SlotCount;
+                int offset = bestIndex % SlotCount;
+                sb.Append(string.Format(" m{0}:0x{1:X}:{2:F1}ms/{3}", engine, offset, best * ms, Counts[bestIndex]));
+                Ticks[bestIndex] = 0;
+            }
+            _sendTicks = 0;
+            _sendCalls = 0;
+            _uboAttempts = 0;
+            _uboTicks = 0;
+            _uboSuccess = 0;
+            _i2mAttempts = 0;
+            _i2mTicks = 0;
+            _i2mSuccess = 0;
+            Array.Clear(Ticks, 0, Ticks.Length);
+            Array.Clear(Counts, 0, Counts.Length);
+            return sb.ToString();
+        }
+    }
+
+    /// <summary>
+    /// MeloNX-custom: v13 probe. Time spent waiting on guest syncpoints
+    /// and creating host syncs on the GPFIFO processing thread.
+    /// </summary>
+    public static class GpuSyncProbe
+    {
+        private static long _waitTicks;
+        private static long _waits;
+        private static long _maxWaitTicks;
+        private static long _createTicks;
+        private static long _creates;
+
+        public static void Wait(long ticks)
+        {
+            _waitTicks += ticks;
+            _waits++;
+            if (ticks > _maxWaitTicks) _maxWaitTicks = ticks;
+        }
+
+        public static void Create(long ticks)
+        {
+            _createTicks += ticks;
+            _creates++;
+        }
+
+        public static string Take()
+        {
+            double ms = 1000.0 / Stopwatch.Frequency;
+            string result = string.Format("syncwait={0:F0}ms/waits={1}/max={2:F1}ms hostsync={3:F1}ms/{4}",
+                _waitTicks * ms, _waits, _maxWaitTicks * ms, _createTicks * ms, _creates);
+            _waitTicks = 0;
+            _waits = 0;
+            _maxWaitTicks = 0;
+            _createTicks = 0;
+            _creates = 0;
+            return result;
+        }
+    }
+}
+'''
 
 DRAWPROFILER_CS = r"""using System;
 using System.Diagnostics;
@@ -1939,6 +2098,12 @@ namespace Ryujinx.Graphics.Vulkan
         private static long _endPassTicks;
         private static long _submitTicks;
         private static long _tailTicks;
+        private static readonly long[] _causes = new long[8];
+
+        public static void Cause(int id)
+        {
+            Interlocked.Increment(ref _causes[id]);
+        }
 
         public static void Record(long total, long endPass, long submit, long tail)
         {
@@ -1966,6 +2131,11 @@ namespace Ryujinx.Graphics.Vulkan
                 long endPass = Interlocked.Exchange(ref _endPassTicks, 0);
                 long submit = Interlocked.Exchange(ref _submitTicks, 0);
                 long tail = Interlocked.Exchange(ref _tailTicks, 0);
+                long c1 = Interlocked.Exchange(ref _causes[1], 0);
+                long c2 = Interlocked.Exchange(ref _causes[2], 0);
+                long c3 = Interlocked.Exchange(ref _causes[3], 0);
+                long c4 = Interlocked.Exchange(ref _causes[4], 0);
+                long c5 = Interlocked.Exchange(ref _causes[5], 0);
 
                 long lastFlush = _lastFlush;
                 _lastFlush = now;
@@ -1976,6 +2146,9 @@ namespace Ryujinx.Graphics.Vulkan
                     "{0:HH:mm:ss.fff} {1} wall={2:F0}ms flushes={3} total={4:F0}ms endpass={5:F0}ms submit={6:F0}ms tail={7:F0}ms other={8:F0}ms",
                     DateTime.UtcNow, Marker, (now - lastFlush) * ms, count,
                     total * ms, endPass * ms, submit * ms, tail * ms, other * ms);
+
+                line += string.Format(" causes={0}/{1}/{2}/{3}/{4} thr={5}", c1, c2, c3, c4, c5,
+                    System.Threading.Thread.CurrentThread.Name ?? System.Threading.Thread.CurrentThread.ManagedThreadId.ToString());
 
                 try
                 {
@@ -2624,6 +2797,338 @@ def patch_command_pool_depth(root):
         print("[warn] CommandBufferPool.MaxCommandBuffers 锚点没匹配上")
 
 
+def patch_probe_v13(root):
+    """Q（级别 13）：v12 探针——3D 方法分项耗时、同步等待、EndCommandBuffer/fence、线程名、flush 成因。"""
+    gpu = os.path.join(root, "Ryujinx.Graphics.Gpu")
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    gp = os.path.join(gpu, "Engine", "GPFifo")
+
+    if os.path.isdir(gpu):
+        target = os.path.join(gpu, "GpuProbe.cs")
+        if "class GpuMethodProbe" not in (read(target) if os.path.isfile(target) else ""):
+            write(target, GPU_PROBE_CS)
+            print("[ok] 新增 Ryujinx.Graphics.Gpu/GpuProbe.cs（v13 分方法/同步等待探针）")
+        else:
+            print("[info] GpuProbe.cs 已存在，跳过")
+    else:
+        print("[warn] 没找到 Ryujinx.Graphics.Gpu，跳过 v13 探针类")
+
+    path = os.path.join(gp, "GPFifoProcessor.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 GPFifoProcessor.cs，跳过 v13 分方法探针")
+    else:
+        text = read(path)
+        if "GpuMethodProbe" in text:
+            print("[info] GPFifoProcessor 已有 v13 探针，跳过")
+        else:
+            ok = 0
+            old_send = (
+                "                switch (subChannel)\n"
+                "                {\n"
+                "                    case 0:\n"
+                "                        _3dClass.Write(offset, argument);\n"
+                "                        break;\n"
+                "                    case 1:\n"
+                "                        _computeClass.Write(offset, argument);\n"
+                "                        break;\n"
+                "                    case 2:\n"
+                "                        _i2mClass.Write(offset, argument);\n"
+                "                        break;\n"
+                "                    case 3:\n"
+                "                        _2dClass.Write(offset, argument);\n"
+                "                        break;\n"
+                "                    case 4:\n"
+                "                        _dmaClass.Write(offset, argument);\n"
+                "                        break;\n"
+                "                }\n"
+            )
+            new_send = (
+                "                switch (subChannel)\n"
+                "                {\n"
+                "                    case 0:\n"
+                "                    {\n"
+                "                        long __meloM0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _3dClass.Write(offset, argument);\n"
+                "                        GpuMethodProbe.Add(0, offset, System.Diagnostics.Stopwatch.GetTimestamp() - __meloM0);\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    case 1:\n"
+                "                    {\n"
+                "                        long __meloM1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _computeClass.Write(offset, argument);\n"
+                "                        GpuMethodProbe.Add(1, offset, System.Diagnostics.Stopwatch.GetTimestamp() - __meloM1);\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    case 2:\n"
+                "                    {\n"
+                "                        long __meloM2 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _i2mClass.Write(offset, argument);\n"
+                "                        GpuMethodProbe.Add(2, offset, System.Diagnostics.Stopwatch.GetTimestamp() - __meloM2);\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    case 3:\n"
+                "                    {\n"
+                "                        long __meloM3 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _2dClass.Write(offset, argument);\n"
+                "                        GpuMethodProbe.Add(3, offset, System.Diagnostics.Stopwatch.GetTimestamp() - __meloM3);\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    case 4:\n"
+                "                    {\n"
+                "                        long __meloM4 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _dmaClass.Write(offset, argument);\n"
+                "                        GpuMethodProbe.Add(4, offset, System.Diagnostics.Stopwatch.GetTimestamp() - __meloM4);\n"
+                "                        break;\n"
+                "                    }\n"
+                "                }\n"
+            )
+            if old_send in text:
+                text = text.replace(old_send, new_send, 1)
+                ok += 1
+            else:
+                print("[warn] v13 Send 分支锚点没匹配上")
+
+            old_i2m = (
+                "                    if (TryFastI2mBufferUpdate(commandBuffer, ref index))\n"
+                "                    {\n"
+                "                        continue;\n"
+                "                    }\n"
+            )
+            new_i2m = (
+                "                    long __meloFI0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                    bool __meloFIok = TryFastI2mBufferUpdate(commandBuffer, ref index);\n"
+                "                    GpuMethodProbe.FastI2m(System.Diagnostics.Stopwatch.GetTimestamp() - __meloFI0, __meloFIok);\n"
+                "                    if (__meloFIok)\n"
+                "                    {\n"
+                "                        continue;\n"
+                "                    }\n"
+            )
+            if old_i2m in text:
+                text = text.replace(old_i2m, new_i2m, 1)
+                ok += 1
+            else:
+                print("[warn] v13 I2M fast path 锚点没匹配上")
+
+            old_ubo = (
+                "                    if (TryFastUniformBufferUpdate(meth, commandBuffer, index))\n"
+                "                    {\n"
+                "                        index += meth.MethodCount;\n"
+                "                        continue;\n"
+                "                    }\n"
+            )
+            new_ubo = (
+                "                    long __meloFU0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                    bool __meloFUok = TryFastUniformBufferUpdate(meth, commandBuffer, index);\n"
+                "                    GpuMethodProbe.FastUbo(System.Diagnostics.Stopwatch.GetTimestamp() - __meloFU0, __meloFUok);\n"
+                "                    if (__meloFUok)\n"
+                "                    {\n"
+                "                        index += meth.MethodCount;\n"
+                "                        continue;\n"
+                "                    }\n"
+            )
+            if old_ubo in text:
+                text = text.replace(old_ubo, new_ubo, 1)
+                ok += 1
+            else:
+                print("[warn] v13 UBO fast path 锚点没匹配上")
+
+            write(path, text)
+            print(f"[ok] GPFifoProcessor: v13 分方法计时 {ok}/3 处")
+
+    path = os.path.join(gp, "GPFifoClass.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 GPFifoClass.cs，跳过 syncpoint 等待计时")
+    else:
+        text = read(path)
+        if "GpuSyncProbe" in text:
+            print("[info] GPFifoClass 已有 syncpoint 等待计时，跳过")
+        else:
+            ok = 0
+            old_wait = (
+                "                _context.Synchronization.WaitOnSyncpoint(syncpointId, threshold, Timeout.InfiniteTimeSpan);\n"
+            )
+            new_wait = (
+                "                long __meloSW0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                _context.Synchronization.WaitOnSyncpoint(syncpointId, threshold, Timeout.InfiniteTimeSpan);\n"
+                "                GpuSyncProbe.Wait(System.Diagnostics.Stopwatch.GetTimestamp() - __meloSW0);\n"
+            )
+            if old_wait in text:
+                text = text.replace(old_wait, new_wait, 1)
+                ok += 1
+            else:
+                print("[warn] v13 WaitOnSyncpoint 锚点没匹配上")
+
+            old_incr = (
+                "                _context.CreateHostSyncIfNeeded(HostSyncFlags.StrictSyncpoint);\n"
+                "                _context.Synchronization.IncrementSyncpoint(syncpointId);\n"
+            )
+            new_incr = (
+                "                long __meloSC0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                _context.CreateHostSyncIfNeeded(HostSyncFlags.StrictSyncpoint);\n"
+                "                GpuSyncProbe.Create(System.Diagnostics.Stopwatch.GetTimestamp() - __meloSC0);\n"
+                "                _context.Synchronization.IncrementSyncpoint(syncpointId);\n"
+            )
+            if old_incr in text:
+                text = text.replace(old_incr, new_incr, 1)
+                ok += 1
+            else:
+                print("[warn] v13 StrictSyncpoint hostsync 锚点没匹配上")
+
+            old_ref = (
+                "            _context.Renderer.Pipeline.CommandBufferBarrier();\n"
+                "\n"
+                "            _context.CreateHostSyncIfNeeded(HostSyncFlags.Strict);\n"
+            )
+            new_ref = (
+                "            _context.Renderer.Pipeline.CommandBufferBarrier();\n"
+                "\n"
+                "            long __meloSC1 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            _context.CreateHostSyncIfNeeded(HostSyncFlags.Strict);\n"
+                "            GpuSyncProbe.Create(System.Diagnostics.Stopwatch.GetTimestamp() - __meloSC1);\n"
+            )
+            if old_ref in text:
+                text = text.replace(old_ref, new_ref, 1)
+                ok += 1
+            else:
+                print("[warn] v13 SetReference hostsync 锚点没匹配上")
+
+            write(path, text)
+            print(f"[ok] GPFifoClass: v13 sync 等待/宿主同步计时 {ok}/3 处")
+
+    path = os.path.join(vk, "CommandBufferPool.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 CommandBufferPool.cs，跳过 EndCommandBuffer/fence 计时")
+    else:
+        text = read(path)
+        if "PipeProfiler.EndCmd" in text:
+            print("[info] CommandBufferPool 已有 EndCommandBuffer/fence 计时，跳过")
+        else:
+            ok = 0
+            old_end = "                _api.EndCommandBuffer(commandBuffer).ThrowOnError();\n"
+            new_end = (
+                "                long __meloE0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                _api.EndCommandBuffer(commandBuffer).ThrowOnError();\n"
+                "                PipeProfiler.EndCmd(System.Diagnostics.Stopwatch.GetTimestamp() - __meloE0);\n"
+            )
+            if old_end in text:
+                text = text.replace(old_end, new_end, 1)
+                ok += 1
+            else:
+                print("[warn] v13 EndCommandBuffer 锚点没匹配上")
+
+            old_fence = "                entry.Fence.Wait();\n"
+            new_fence = (
+                "                long __meloFW0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                entry.Fence.Wait();\n"
+                "                PipeProfiler.FenceWait(System.Diagnostics.Stopwatch.GetTimestamp() - __meloFW0);\n"
+            )
+            if old_fence in text:
+                text = text.replace(old_fence, new_fence, 1)
+                ok += 1
+            else:
+                print("[warn] v13 Fence.Wait 锚点没匹配上")
+
+            write(path, text)
+            print(f"[ok] CommandBufferPool: v13 EndCommandBuffer/fence 计时 {ok}/2 处")
+
+    path = os.path.join(vk, "PipelineFull.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 PipelineFull.cs，跳过 flush 成因计数")
+    else:
+        text = read(path)
+        if "FlushPartsProfiler.Cause" in text:
+            print("[info] PipelineFull 已有 flush 成因计数，跳过")
+        else:
+            ok = 0
+            replacements = [
+                (
+                    "        private void FlushPendingQuery()\n"
+                    "        {\n"
+                    "            if (AutoFlush.ShouldFlushQuery())\n"
+                    "            {\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n"
+                    "        }\n",
+                    "        private void FlushPendingQuery()\n"
+                    "        {\n"
+                    "            if (AutoFlush.ShouldFlushQuery())\n"
+                    "            {\n"
+                    "                FlushPartsProfiler.Cause(1);\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n"
+                    "        }\n",
+                ),
+                (
+                    "                if (_byteWeight >= MinByteWeightForFlush)\n"
+                    "                {\n"
+                    "                    FlushCommandsImpl();\n"
+                    "                }\n",
+                    "                if (_byteWeight >= MinByteWeightForFlush)\n"
+                    "                {\n"
+                    "                    FlushPartsProfiler.Cause(2);\n"
+                    "                    FlushCommandsImpl();\n"
+                    "                }\n",
+                ),
+                (
+                    "            if (AutoFlush.RegisterPendingQuery())\n"
+                    "            {\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n",
+                    "            if (AutoFlush.RegisterPendingQuery())\n"
+                    "            {\n"
+                    "                FlushPartsProfiler.Cause(3);\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n",
+                ),
+                (
+                    "            if (AutoFlush.ShouldFlushAttachmentChange(DrawCount))\n"
+                    "            {\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n",
+                    "            if (AutoFlush.ShouldFlushAttachmentChange(DrawCount))\n"
+                    "            {\n"
+                    "                FlushPartsProfiler.Cause(4);\n"
+                    "                FlushCommandsImpl();\n"
+                    "            }\n",
+                ),
+            ]
+            for old, new in replacements:
+                if old in text:
+                    text = text.replace(old, new, 1)
+                    ok += 1
+                else:
+                    print(f"[warn] v13 flush 成因锚点没匹配上: {old.splitlines()[0].strip()[:60]}")
+            write(path, text)
+            print(f"[ok] PipelineFull: v13 flush 成因计数 {ok}/4 处")
+
+    path = os.path.join(vk, "VulkanRenderer.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 VulkanRenderer.cs，跳过 draw 阈值 flush 计数")
+    else:
+        text = read(path)
+        if "FlushPartsProfiler.Cause" in text:
+            print("[info] VulkanRenderer 已有 flush 成因计数，跳过")
+        else:
+            old = (
+                "        internal void FlushAllCommands()\n"
+                "        {\n"
+                "            _pipeline?.FlushCommandsImpl();\n"
+                "        }\n"
+            )
+            new = (
+                "        internal void FlushAllCommands()\n"
+                "        {\n"
+                "            FlushPartsProfiler.Cause(5);\n"
+                "            _pipeline?.FlushCommandsImpl();\n"
+                "        }\n"
+            )
+            if old in text:
+                write(path, text.replace(old, new, 1))
+                print("[ok] VulkanRenderer: v13 draw 阈值 flush 成因计数")
+            else:
+                print("[warn] v13 FlushAllCommands 锚点没匹配上")
+
+
 def main():
     if len(sys.argv) < 2:
         print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7|8|9]")
@@ -2677,6 +3182,8 @@ def main():
     if level >= 12:
         patch_autoflush_tuning_v11(root)    # O AutoFlush 阈值再放大（v11，flush ~50/s）
         patch_flush_parts(root)             # P flush 分段计时（v11）
+    if level >= 13:
+        patch_probe_v13(root)               # Q v12 探针（分方法/同步等待/fence/成因）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
