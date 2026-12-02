@@ -1691,6 +1691,8 @@ namespace Ryujinx.Graphics.Vulkan
         private static long _rentWaitTicks;
         private static long _submits;
         private static long _submitTicks;
+        private static long _begins;
+        private static long _beginWaitTicks;
         private static long _maxInUse;
 
         public static void Rent(long waitTicks)
@@ -1704,6 +1706,12 @@ namespace Ryujinx.Graphics.Vulkan
             }
 
             FlushIfDue();
+        }
+
+        public static void Begin(long ticks)
+        {
+            Interlocked.Increment(ref _begins);
+            Interlocked.Add(ref _beginWaitTicks, ticks);
         }
 
         public static void Submit(long ticks)
@@ -1745,6 +1753,8 @@ namespace Ryujinx.Graphics.Vulkan
                 long rentWaits = Interlocked.Exchange(ref _rentWaits, 0);
                 long submits = Interlocked.Exchange(ref _submits, 0);
                 long submitTicks = Interlocked.Exchange(ref _submitTicks, 0);
+                long begins = Interlocked.Exchange(ref _begins, 0);
+                long beginWaitTicks = Interlocked.Exchange(ref _beginWaitTicks, 0);
                 long maxInUse = Interlocked.Exchange(ref _maxInUse, 0);
                 long draws = DrawStats.Take();
 
@@ -1753,9 +1763,10 @@ namespace Ryujinx.Graphics.Vulkan
                 double ms = 1000.0 / Stopwatch.Frequency;
 
                 string line = string.Format(
-                    "{0:HH:mm:ss.fff} {1} wall={2:F0}ms rents={3} rentWait={4:F1}ms/{5} submits={6} submit={7:F1}ms maxInUse={8} draws={9}",
+                    "{0:HH:mm:ss.fff} {1} wall={2:F0}ms rents={3} rentWait={4:F1}ms rentWaits={5} submits={6} submit={7:F1}ms begins={8} beginWait={9:F1}ms maxInUse={10} draws={11}",
                     DateTime.UtcNow, Marker, (now - lastFlush) * ms, rents,
-                    rentWaitTicks * ms, rentWaits, submits, submitTicks * ms, maxInUse, draws);
+                    rentWaitTicks * ms, rentWaits, submits, submitTicks * ms,
+                    begins, beginWaitTicks * ms, maxInUse, draws);
 
                 try
                 {
@@ -2057,8 +2068,24 @@ def patch_pipeline_profiler(root):
                 text = text.replace(old2, new2, 1)
             else:
                 print("[warn] CommandBufferPool.Return 提交锚点没匹配上")
+            old3 = (
+                "                        _api.BeginCommandBuffer(entry.CommandBuffer, in commandBufferBeginInfo).ThrowOnError();\n"
+                "\n"
+                "                        return new CommandBufferScoped(this, entry.CommandBuffer, cursor);\n"
+            )
+            new3 = (
+                "                        long __meloB0 = System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "                        _api.BeginCommandBuffer(entry.CommandBuffer, in commandBufferBeginInfo).ThrowOnError();\n"
+                "                        PipeProfiler.Begin(System.Diagnostics.Stopwatch.GetTimestamp() - __meloB0);\n"
+                "\n"
+                "                        return new CommandBufferScoped(this, entry.CommandBuffer, cursor);\n"
+            )
+            if old3 in text:
+                text = text.replace(old3, new3, 1)
+            else:
+                print("[warn] CommandBufferPool.Rent BeginCommandBuffer 锚点没匹配上")
             write(path, text)
-            print("[ok] CommandBufferPool: rent 等待/提交计时")
+            print("[ok] CommandBufferPool: rent 等待/begin/提交计时")
 
     path = os.path.join(vk, "PipelineBase.cs")
     if not os.path.isfile(path):
@@ -2074,9 +2101,35 @@ def patch_pipeline_profiler(root):
             print(f"[ok] PipelineBase: draw 计数（{count} 处）")
 
 
+def patch_command_pool_depth(root):
+    """L（级别 9）：CommandBufferPool 16 -> 64，验证 rentWait 是 GPU 背压还是 fence 延迟。"""
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    path = os.path.join(vk, "CommandBufferPool.cs")
+
+    if not os.path.isfile(path):
+        print("[warn] 没找到 CommandBufferPool.cs，跳过命令池扩容")
+        return
+
+    text = read(path)
+    if "MeloNX-custom: pool-depth" in text:
+        print("[info] CommandBufferPool 已扩容，跳过")
+        return
+
+    old = "        public const int MaxCommandBuffers = 16;"
+    new = (
+        "        // MeloNX-custom: pool-depth\n"
+        "        public const int MaxCommandBuffers = 64;"
+    )
+    if old in text:
+        write(path, text.replace(old, new, 1))
+        print("[ok] CommandBufferPool.MaxCommandBuffers: 16 -> 64")
+    else:
+        print("[warn] CommandBufferPool.MaxCommandBuffers 锚点没匹配上")
+
+
 def main():
     if len(sys.argv) < 2:
-        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7|8]")
+        print("用法: patch_melonx.py <src> [级别 1|2|3|4|5|6|7|8|9]")
         return 2
     root = sys.argv[1]
     level = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -2118,6 +2171,8 @@ def main():
         patch_frame_profiler(root)         # J 主循环/呈现分阶段计时（测量版 v6）
     if level >= 8:
         patch_pipeline_profiler(root)      # K 命令管线细分计时（测量版 v7）
+    if level >= 9:
+        patch_command_pool_depth(root)     # L 命令池 16->64（v8 对照实验）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
