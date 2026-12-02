@@ -1818,6 +1818,103 @@ namespace Ryujinx.Graphics.Vulkan
 '''
 
 
+DRAWPROFILER_CS = r"""using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// MeloNX-custom: draw-profiler (v9).
+    /// Splits per-draw time into prep (state setup) vs vk (command recording),
+    /// counts command-buffer flushes and GPFIFO words. Appends one line per wall
+    /// second to Documents/logs/drawtime.log.
+    /// </summary>
+    internal static class DrawProfiler
+    {
+        private const string Marker = "MeloNX-custom: draw-profiler";
+        private static readonly object _lock = new object();
+        private static readonly Stopwatch _wall = Stopwatch.StartNew();
+        private static string _path;
+        private static long _lastFlush;
+        private static long _draws;
+        private static long _drawTicks;
+        private static long _vkTicks;
+        private static long _flushes;
+        private static long _flushTicks;
+
+        public static void RecordDraw(long ticks)
+        {
+            Interlocked.Increment(ref _draws);
+            Interlocked.Add(ref _drawTicks, ticks);
+            FlushIfDue();
+        }
+
+        public static void RecordVk(long ticks)
+        {
+            Interlocked.Add(ref _vkTicks, ticks);
+        }
+
+        public static void RecordFlush(long ticks)
+        {
+            Interlocked.Increment(ref _flushes);
+            Interlocked.Add(ref _flushTicks, ticks);
+            FlushIfDue();
+        }
+
+        private static void FlushIfDue()
+        {
+            lock (_lock)
+            {
+                long now = _wall.ElapsedTicks;
+
+                if (now - _lastFlush < Stopwatch.Frequency)
+                {
+                    return;
+                }
+
+                long draws = Interlocked.Exchange(ref _draws, 0);
+                long drawTicks = Interlocked.Exchange(ref _drawTicks, 0);
+                long vkTicks = Interlocked.Exchange(ref _vkTicks, 0);
+                long flushes = Interlocked.Exchange(ref _flushes, 0);
+                long flushTicks = Interlocked.Exchange(ref _flushTicks, 0);
+
+                long lastFlush = _lastFlush;
+                _lastFlush = now;
+                double ms = 1000.0 / Stopwatch.Frequency;
+
+                string line = string.Format(
+                    "{0:HH:mm:ss.fff} {1} wall={2:F0}ms draws={3} draw={4:F0}ms vk={5:F0}ms prep={6:F0}ms flushes={7} flush={8:F0}ms",
+                    DateTime.UtcNow, Marker, (now - lastFlush) * ms, draws,
+                    drawTicks * ms, vkTicks * ms, (drawTicks - vkTicks) * ms,
+                    flushes, flushTicks * ms);
+
+                try
+                {
+                    if (_path == null)
+                    {
+                        string home = Environment.GetEnvironmentVariable("HOME");
+                        _path = string.IsNullOrEmpty(home)
+                            ? Path.Combine(Path.GetTempPath(), "drawtime.log")
+                            : Path.Combine(home, "Documents", "logs", "drawtime.log");
+                        string dir = Path.GetDirectoryName(_path);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            Directory.CreateDirectory(dir);
+                        }
+                    }
+                    File.AppendAllText(_path, line + "\n");
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+}
+"""
+
 def patch_pipeline_profiler(root):
     """K（级别 8）：ProcessFrame / GPFIFO / 命令缓冲池 / draw 数量细分计时（测量版 v7）。"""
     hle = os.path.join(root, "Ryujinx.HLE")
@@ -2101,6 +2198,163 @@ def patch_pipeline_profiler(root):
             print(f"[ok] PipelineBase: draw 计数（{count} 处）")
 
 
+def patch_draw_profiler(root):
+    """M（级别 10）：draw 内部细分计时（v9）——prep/vk/flush/sends/words 每秒总账。"""
+    vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
+    gpu = os.path.join(root, "Ryujinx.Graphics.Gpu", "Engine", "GPFifo")
+
+    if os.path.isdir(vk):
+        target = os.path.join(vk, "DrawProfiler.cs")
+        if "class DrawProfiler" not in (read(target) if os.path.isfile(target) else ""):
+            write(target, DRAWPROFILER_CS)
+            print("[ok] 新增 Ryujinx.Graphics.Vulkan/DrawProfiler.cs（draw/vk/flush 计时）")
+        else:
+            print("[info] DrawProfiler.cs 已存在，跳过")
+    else:
+        print("[warn] 没找到 Ryujinx.Graphics.Vulkan，跳过 draw-profiler")
+        return
+
+    # ---- PipelineBase.cs：6 个 Draw 入口包 try/finally + vkCmd 调用计时 ----
+    path = os.path.join(vk, "PipelineBase.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 PipelineBase.cs，跳过 draw 插桩")
+    else:
+        text = read(path)
+        if "DrawProfiler.RecordDraw" in text:
+            print("[info] PipelineBase 已插桩，跳过")
+        else:
+            ok = 0
+
+            # 函数签名锚点（唯一）
+            for sig in [
+                "        public void Draw(int vertexCount, int instanceCount, int firstVertex, int firstInstance)\n        {\n",
+                "        public void DrawIndexed(int indexCount, int instanceCount, int firstIndex, int firstVertex, int firstInstance)\n        {\n",
+                "        public void DrawIndexedIndirect(BufferRange indirectBuffer)\n        {\n",
+                "        public void DrawIndexedIndirectCount(BufferRange indirectBuffer, BufferRange parameterBuffer, int maxDrawCount, int stride)\n        {\n",
+                "        public void DrawIndirect(BufferRange indirectBuffer)\n        {\n",
+                "        public void DrawIndirectCount(BufferRange indirectBuffer, BufferRange parameterBuffer, int maxDrawCount, int stride)\n        {\n",
+            ]:
+                new_sig = sig + "            long __melDT0 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n            try\n            {\n"
+                if sig in text:
+                    text = text.replace(sig, new_sig, 1)
+                    ok += 1
+                else:
+                    print(f"[warn] Draw 入口锚点没匹配上: {sig.split(chr(10))[0].strip()[:60]}")
+
+            # 函数体结束锚点：这 6 个函数都以 vkCmd 调用 + ";\n        }\n" 收尾。
+            # 在每个 "Gd.Api.Cmd" 调用行外包计时（简单 replace 整行不可靠），
+            # 改为：给每个 vk 调用前抓时间戳、后累加 —— 用逐行处理。
+            lines = text.split("\n")
+            out = []
+            i = 0
+            vk_wrapped = 0
+            while i < len(lines):
+                line = lines[i]
+                stripped = line.strip()
+                # 单行 vkCmd 调用（以 ; 结尾）
+                if (stripped.startswith("Gd.Api.Cmd") or stripped.startswith("Gd.DrawIndirectCountApi.Cmd")) and stripped.endswith(";"):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    var = f"__melVK{vk_wrapped}"
+                    out.append(indent + f"long {var} = global::System.Diagnostics.Stopwatch.GetTimestamp();")
+                    out.append(line)
+                    out.append(indent + f"DrawProfiler.RecordVk(global::System.Diagnostics.Stopwatch.GetTimestamp() - {var});")
+                    vk_wrapped += 1
+                else:
+                    out.append(line)
+                i += 1
+            text = "\n".join(out)
+
+            # 收尾：6 个函数的结束 "        }\n" 不好逐个定位；
+            # 用 finally 兜底：把刚才 try 后的函数体尾部补 finally。
+            # 处理方式：对每个插入过 try 的函数，找到它的 vkCmd 计时行之后第一个 8 空格缩进的 "        }"，
+            # 在其前插入 finally 块。逐行扫描状态机实现。
+            lines = text.split("\n")
+            out = []
+            i = 0
+            finally_added = 0
+            in_draw_fn = 0  # 未闭合的 try 数
+            while i < len(lines):
+                line = lines[i]
+                if "long __melDT0 = global::System.Diagnostics.Stopwatch.GetTimestamp();" in line:
+                    in_draw_fn += 1
+                    out.append(line)
+                elif in_draw_fn > 0 and line == "        }":
+                    # 这是函数级结束（8 空格 + }）
+                    out.append("            }")
+                    out.append("            finally")
+                    out.append("            {")
+                    out.append("                DrawProfiler.RecordDraw(global::System.Diagnostics.Stopwatch.GetTimestamp() - __melDT0);")
+                    out.append("            }")
+                    out.append(line)
+                    in_draw_fn -= 1
+                    finally_added += 1
+                else:
+                    out.append(line)
+                i += 1
+            text = "\n".join(out)
+
+            write(path, text)
+            print(f"[ok] PipelineBase: {ok}/6 draw 入口 try/finally, {vk_wrapped} 个 vkCmd 计时, {finally_added} 个 finally")
+
+    # ---- PipelineFull.cs：FlushCommandsImpl 计时 ----
+    path = os.path.join(vk, "PipelineFull.cs")
+    if not os.path.isfile(path):
+        print("[warn] 没找到 PipelineFull.cs，跳过 flush 插桩")
+    else:
+        text = read(path)
+        if "DrawProfiler.RecordFlush" in text:
+            print("[info] PipelineFull 已插桩，跳过")
+        else:
+            old = (
+                "        public void FlushCommandsImpl()\n"
+                "        {\n"
+                "            AutoFlush.RegisterFlush(DrawCount);\n"
+                "            EndRenderPass();\n"
+            )
+            new = (
+                "        public void FlushCommandsImpl()\n"
+                "        {\n"
+                "            // MeloNX-custom: draw-profiler\n"
+                "            long __melFL0 = global::System.Diagnostics.Stopwatch.GetTimestamp();\n"
+                "            try\n"
+                "            {\n"
+                "            AutoFlush.RegisterFlush(DrawCount);\n"
+                "            EndRenderPass();\n"
+            )
+            if old in text:
+                text = text.replace(old, new, 1)
+                # 对应收尾：Restore(); 之后的函数结束 } 前插 finally
+                old2 = (
+                    "            Gd.ResetCounterPool();\n"
+                    "\n"
+                    "            Restore();\n"
+                    "        }\n"
+                )
+                new2 = (
+                    "            Gd.ResetCounterPool();\n"
+                    "\n"
+                    "            Restore();\n"
+                    "            }\n"
+                    "            finally\n"
+                    "            {\n"
+                    "                DrawProfiler.RecordFlush(global::System.Diagnostics.Stopwatch.GetTimestamp() - __melFL0);\n"
+                    "            }\n"
+                    "        }\n"
+                )
+                if old2 in text:
+                    text = text.replace(old2, new2, 1)
+                    write(path, text)
+                    print("[ok] PipelineFull.FlushCommandsImpl: flush 计时")
+                else:
+                    print("[warn] FlushCommandsImpl 收尾锚点没匹配上（try 已插入但 finally 没补上，需人工检查）")
+                    write(path, text)
+            else:
+                print("[warn] FlushCommandsImpl 锚点没匹配上")
+
+    # GPFifoProcessor（Gpu 层）不引用 Graphics.Vulkan，Send 计数已砍掉——
+    # words 数量已有 proctime.log 的 kwords 覆盖，避免跨层依赖。
+
+
 def patch_command_pool_depth(root):
     """L（级别 9）：CommandBufferPool 16 -> 64，验证 rentWait 是 GPU 背压还是 fence 延迟。"""
     vk = os.path.join(root, "Ryujinx.Graphics.Vulkan")
@@ -2173,6 +2427,8 @@ def main():
         patch_pipeline_profiler(root)      # K 命令管线细分计时（测量版 v7）
     if level >= 9:
         patch_command_pool_depth(root)     # L 命令池 16->64（v8 对照实验）
+    if level >= 10:
+        patch_draw_profiler(root)          # M draw 内部细分计时（v9）
     print("\n=== 补丁脚本结束 ===")
     return 0
 
